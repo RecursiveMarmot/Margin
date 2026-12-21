@@ -120,6 +120,8 @@ fun Home(vm: LibraryModel) {
         }
     }
     val bg = if (night) Color(0xff111113) else Color(0xfff6f5f3)
+    val paper = options[intPreferencesKey("paper")] ?: 0
+    val readerBg = if (night) Color(0xff191918) else paperColor(paper)
     val palette = if (night) darkColorScheme(background=bg,surface=Color(0xff222125),
         primary=Color(0xffffb495),onPrimary=Color(0xff44192a),onSurface=Color(0xfff5f2ee),
         onBackground=Color(0xfff5f2ee),surfaceVariant=Color(0xff302f34),onSurfaceVariant=Color(0xffbbb7bf),
@@ -159,7 +161,8 @@ fun Home(vm: LibraryModel) {
         }
         BackHandler(current == null && tab != 0) { tab = 0 }
         val holder = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
-        Scaffold(snackbarHost = { SnackbarHost(bar) }, bottomBar = {
+        Scaffold(containerColor = if (current != null) readerBg else bg,
+            snackbarHost = { SnackbarHost(bar) }, bottomBar = {
             Column {
                 if (vm.status.isNotEmpty()) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -195,9 +198,7 @@ fun Home(vm: LibraryModel) {
     }
 }
 
-internal fun shelfColumns(value:Int?)=value?.takeIf { it in 1..4 } ?: 3
-
-private val sortLabels=listOf("最近","新入","进度","书名","格式")
+internal fun shelfColumns(value:Int?)=value?.takeIf { it == 1 || it == 3 } ?: 3
 
 private data class ShelfItem(val book:Book?=null,val novel:TxtNovel?=null) {
     val id=book?.id ?: "novel:"+novel!!.hit.url
@@ -244,7 +245,6 @@ fun Shelf(vm: LibraryModel, books: List<Book>, pick: () -> Unit) {
     var confirm by remember { mutableStateOf(false) }
     val options by vm.options.collectAsState()
     val columns=shelfColumns(options[intPreferencesKey("shelfColumns")])
-    val ordering=options[intPreferencesKey("shelfOrder")]?.takeIf { it in sortLabels.indices } ?: 0
     var arrange by remember { mutableStateOf(false) }
     val recent = books.maxByOrNull { it.opened }?.takeIf { it.opened>0 && !filter && !favorites }
     BackHandler(filter || favorites) {
@@ -259,20 +259,13 @@ fun Shelf(vm: LibraryModel, books: List<Book>, pick: () -> Unit) {
     val catalogs by produceState(emptyList<TxtNovel>(),serial==null,vm.transfers.running){
         value=withContext(Dispatchers.IO){readCatalogs(vm.transfers.folder)}
     }
-    val visible=remember(books,catalogs,query,favorites,ordering) {
-        val rows=buildList {
+    val visible=remember(books,catalogs,query,favorites) {
+        buildList {
             books.filter { (!favorites || it.favorite) && (it.title.contains(query,true) ||
                 it.fileName.contains(query,true)) }.forEach { add(ShelfItem(book=it)) }
             if(!favorites) catalogs.distinctBy { it.hit.url }.filter { it.hit.title.contains(query,true) }
                 .forEach { add(ShelfItem(novel=it)) }
-        }
-        when(ordering){
-            1 -> rows.sortedByDescending { it.book?.added ?: 0L }
-            2 -> rows.sortedByDescending { it.progress }
-            3 -> rows.sortedBy { it.title.lowercase() }
-            4 -> rows.sortedBy { it.type }
-            else -> rows.sortedByDescending { it.book?.opened ?: 0L }
-        }
+        }.sortedByDescending { it.book?.opened ?: 0L }
     }
     val grid=rememberLazyGridState()
     val empty=books.isEmpty() && catalogs.isEmpty()
@@ -292,18 +285,18 @@ fun Shelf(vm: LibraryModel, books: List<Book>, pick: () -> Unit) {
     }
     if(filter) field(query,"搜索书名或文件名",{query=it})
     if(arrange) Panel("书架布局",{arrange=false}){
-        Segment(listOf("1列","2列","3列","4列"),columns-1){
-            vm.set("shelfColumns",it+1)
+        Segment(listOf("1列","3列"),if(columns==1) 0 else 1){
+            vm.set("shelfColumns",if(it==0) 1 else 3)
             arrange=false
         }
-        Text("一列显示详细列表，二至四列显示封面。",fontSize=13.sp,color=colors.onSurfaceVariant)
+        Text("一列显示详细列表，三列显示封面。",fontSize=13.sp,color=colors.onSurfaceVariant)
     }
     if(!empty) Row(Modifier.fillMaxWidth().padding(horizontal=6.dp),
         verticalAlignment=Alignment.CenterVertically){
         Row(Modifier.weight(1f).horizontalScroll(rememberScrollState())){
-            sortLabels.forEachIndexed { i,label ->
-                val active=i==ordering
-                Column(Modifier.selectable(active,onClick={ vm.set("shelfOrder",i) })
+            listOf("最近" to false,"收藏" to true).forEach { (label,onlyFavorites) ->
+                val active=favorites==onlyFavorites
+                Column(Modifier.selectable(active,onClick={ favorites=onlyFavorites })
                     .widthIn(min=50.dp).heightIn(min=44.dp).padding(horizontal=10.dp),
                     horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center) {
                     Text(label,fontSize=15.sp,fontWeight=if(active) FontWeight.Bold else FontWeight.Normal,
@@ -313,20 +306,14 @@ fun Shelf(vm: LibraryModel, books: List<Book>, pick: () -> Unit) {
                 }
             }
         }
-        IconToggleButton(favorites,{favorites=it}){
-            Icon(if(favorites) Icons.Outlined.Star else Icons.Outlined.StarOutline,
-                if(favorites) "显示全部" else "只看收藏")
-        }
     }
     // Keep the user's scroll anchor across layout switches and opening the reader.
-    var previousSort by rememberSaveable {mutableIntStateOf(ordering)}
-    LaunchedEffect(ordering,query,favorites){
-        if(previousSort!=ordering || query.isNotEmpty() || favorites) grid.scrollToItem(0)
-        previousSort=ordering
+    LaunchedEffect(query,favorites){
+        if(query.isNotEmpty() || favorites) grid.scrollToItem(0)
     }
     LazyVerticalGrid(GridCells.Fixed(columns),state=grid,
         contentPadding=PaddingValues(start=18.dp,end=18.dp,top=6.dp,bottom=20.dp),
-        horizontalArrangement=Arrangement.spacedBy(if(columns==4) 10.dp else 16.dp),
+        horizontalArrangement=Arrangement.spacedBy(16.dp),
         verticalArrangement=Arrangement.spacedBy(if(columns==1) 8.dp else 18.dp)){
         if(recent!=null) item(key="continue",span={GridItemSpan(maxLineSpan)}){ContinueBook(recent,vm)}
         if(visible.isEmpty()) item(span={GridItemSpan(maxLineSpan)}){
@@ -365,7 +352,7 @@ fun Shelf(vm: LibraryModel, books: List<Book>, pick: () -> Unit) {
                 ShelfCover(entry.id,entry.title,entry.type,book?.let {vm.file(it.id)})
                 Text(if(downloading)"下载中 · $caption" else caption,Modifier.padding(top=7.dp),
                     maxLines=1,overflow=TextOverflow.Ellipsis,fontWeight=FontWeight.Medium,
-                    fontSize=if(columns==4) 12.sp else 14.sp,lineHeight=18.sp)
+                    fontSize=14.sp,lineHeight=18.sp)
             }
         }
     }

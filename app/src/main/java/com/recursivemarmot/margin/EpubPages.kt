@@ -14,6 +14,13 @@ internal fun compactEpubSections(parts:List<String>):List<String> {
                 when {
                     c=='\n' || c=='\r' -> pending='\n'
                     c=='\u200b' || c=='\ufeff' -> Unit
+                    // Full-width spaces carry intentional paragraph indentation.
+                    c=='\u3000' -> {
+                        if(hasText && pending!='\u0000') append(pending)
+                        pending='\u0000'
+                        append(c)
+                        hasText=true
+                    }
                     c.isWhitespace() -> if(pending!='\n') pending=' '
                     else -> {
                         if(hasText && pending!='\u0000') append(pending)

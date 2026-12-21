@@ -16,6 +16,11 @@ class OutlineTest {
         assertEquals(listOf(0,1,5,6),visibleRows(rows,setOf(1)))
         assertEquals(rows.indices.toList(),visibleRows(rows,emptySet()))
     }
+    @Test fun loadedPages() {
+        val rows=chaptersFromPages(listOf("第一章 起点\n正文","","第二章 继续"))
+        assertEquals(listOf("第一章 起点","第二章 继续"),rows.map { it.title })
+        assertEquals(listOf(0,2),rows.map { it.page })
+    }
     @Test fun damagedBookmark() {
         val title="第二篇 股票选择的原则"
         val raw=title.toByteArray(Charsets.UTF_16).filterNot { it.toInt()==9 }.toByteArray()

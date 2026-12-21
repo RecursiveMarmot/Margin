@@ -3,6 +3,8 @@ package com.recursivemarmot.margin
 import android.graphics.Bitmap
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
+import org.jsoup.Jsoup
+import org.jsoup.parser.Parser
 import org.xml.sax.Attributes
 import org.xml.sax.InputSource
 import org.xml.sax.helpers.DefaultHandler
@@ -15,6 +17,70 @@ import javax.xml.parsers.SAXParserFactory
 
 private const val TEXT_LIMIT = 12 * 1024 * 1024
 private const val FILE_LIMIT = 256L * 1024 * 1024
+
+private fun cjkChar(c: Char) = c.code >= 0x2E80
+
+private val blockTags = setOf("body", "p", "div", "section", "article", "aside", "header", "footer",
+    "main", "nav", "blockquote", "li", "ul", "ol", "dl", "dt", "dd", "h1", "h2", "h3", "h4", "h5",
+    "h6", "pre", "figure", "figcaption", "tr", "td", "th", "table")
+
+private class EpubFrame(val tag: String, val id: String?, val classes: Set<String>,
+                        val block: Boolean, var indent: Double, var emitted: Boolean = false)
+
+private data class CssCompound(val tag: String?, val id: String?, val classes: List<String>)
+
+private fun parseCssCompound(raw: String): CssCompound? {
+    if (raw.isEmpty()) return null
+    var i = 0
+    var tag: String? = null
+    var id: String? = null
+    val classes = mutableListOf<String>()
+    if (raw[0] == '*') {
+        i = 1
+    } else if (raw[0].isLetter()) {
+        val end = scanCssName(raw, 0)
+        tag = raw.substring(0, end).lowercase()
+        i = end
+    }
+    while (i < raw.length) {
+        val c = raw[i]
+        if (c == '.' || c == '#') {
+            val end = scanCssName(raw, i + 1)
+            if (end == i + 1) return null
+            val name = raw.substring(i + 1, end)
+            if (c == '.') classes += name else id = name
+            i = end
+        } else return null
+    }
+    return CssCompound(tag, id, classes)
+}
+
+private fun compoundMatches(compound: CssCompound, frame: EpubFrame): Boolean {
+    if (compound.tag != null && compound.tag != frame.tag) return false
+    if (compound.id != null && compound.id != frame.id) return false
+    return compound.classes.all { it in frame.classes }
+}
+
+private fun selectorMatches(selector: String, stack: List<EpubFrame>): Boolean {
+    val parts = selector.replace(">", " ").trim().split(Regex("\\s+"))
+    if (parts.isEmpty() || stack.isEmpty()) return false
+    val compounds = parts.map { parseCssCompound(it) ?: return false }
+    if (!compoundMatches(compounds.last(), stack.last())) return false
+    var frameIndex = stack.size - 2
+    for (ci in compounds.lastIndex - 1 downTo 0) {
+        var matched = false
+        while (frameIndex >= 0) {
+            if (compoundMatches(compounds[ci], stack[frameIndex])) {
+                matched = true
+                frameIndex--
+                break
+            }
+            frameIndex--
+        }
+        if (!matched) return false
+    }
+    return true
+}
 
 fun InputStream.copyChecked(dest: File, update: (Long) -> Unit): String {
     val hash = MessageDigest.getInstance("SHA-256")
@@ -61,7 +127,7 @@ private fun decode(bytes: ByteArray): String {
             String(bytes, Charsets.UTF_16)
         else -> runCatching { Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString() }
             .getOrElse { String(bytes, charset("GB18030")) }
-    }.removePrefix("\uFEFF").trim()
+    }.removePrefix("\uFEFF").trim { it == ' ' || it == '\t' || it == '\n' || it == '\r' }
     val html = text.take(1000).contains(Regex("(?i)<(!doctype\\s+html|html|head|body)\\b"))
     require('\u0000' !in text && !html) { "内容不是纯文本" }
     return text.replace("\r\n", "\n").replace('\r', '\n')
@@ -100,39 +166,236 @@ fun readSections(file: File, type: String): List<String> {
             setFeature("http://xml.org/sax/features/external-general-entities", false)
             setFeature("http://xml.org/sax/features/external-parameter-entities", false)
         }
-        fun parse(path: String, handler: DefaultHandler) {
+        fun xmlText(path: String): String {
             val entry = zip.getEntry(path) ?: error("缺少章节或文档结构")
             budget -= entry.size
             require(entry.size >= 0 && budget >= 0) { "解压后正文超出 12 MB 上限" }
             val xml = zip.getInputStream(entry).bufferedReader().use { it.readText() }
             require(!xml.contains("<!ENTITY", true)) { "不支持自定义 XML 实体" }
+            return xml
+        }
+        fun parse(path: String, handler: DefaultHandler) {
+            val xml = xmlText(path)
             val reader = factory.newSAXParser().xmlReader
             reader.entityResolver = org.xml.sax.EntityResolver { _, _ -> InputSource(StringReader("")) }
             reader.contentHandler = handler
             reader.parse(InputSource(StringReader(xml)))
         }
+        fun saxAttr(attrs: Attributes, name: String): String? {
+            for (i in 0 until attrs.length) {
+                if (attrs.getLocalName(i) == name || attrs.getQName(i) == name ||
+                    attrs.getQName(i) == "w:$name") return attrs.getValue(i)
+            }
+            return null
+        }
+        fun resolveFrom(base: String, ref: String): String? {
+            val target = runCatching {
+                URI(null, null, "/$base", null).resolve(ref.replace(" ", "%20"))
+            }.getOrNull() ?: return null
+            if (target.scheme != null || target.authority != null) return null
+            return target.path.removePrefix("/")
+        }
         fun chapter(path: String) {
             var show = false
             var hidden = 0
-            parse(path, object : DefaultHandler() {
-                override fun startElement(uri: String, local: String, q: String, attrs: Attributes) {
-                    if (local == (if (type == "DOCX") "t" else "body")) show = true
-                    if (local == "script" || local == "style") hidden++
-                    if (local == "br") body.appendLine()
-                    if (local == "tab") body.append('\t')
+            if (type == "DOCX") {
+                val styles = if (zip.getEntry("word/styles.xml") != null)
+                    docxStyles(Jsoup.parse(xmlText("word/styles.xml"), "", Parser.xmlParser()))
+                else DocxStyles(null, emptyMap())
+                class Paragraph {
+                    var style: String? = null
+                    var direct: Double? = null
+                    var hasDirect = false
+                    var emitted = false
                 }
-                override fun characters(ch: CharArray, start: Int, length: Int) {
-                    if (show && hidden == 0) body.append(ch, start, length)
-                }
-                override fun endElement(uri: String, local: String, q: String) {
-                    if (local == "style" || local == "script") hidden--
-                    if (local == (if (type == "DOCX") "t" else "body")) show = false
-                    when (local) {
-                        "p","div","h1","h2","h3","h4","li","tr" -> body.appendLine()
-                        "tc","td" -> body.append('\t')
+                val paragraphs = ArrayDeque<Paragraph>()
+                var pprDepth = 0
+                parse(path, object : DefaultHandler() {
+                    override fun startElement(uri: String, local: String, q: String, attrs: Attributes) {
+                        when (local) {
+                            "p" -> paragraphs.addLast(Paragraph())
+                            "pPr" -> pprDepth++
+                            "pStyle" -> paragraphs.lastOrNull()?.style = saxAttr(attrs, "val")
+                            "ind" -> if (pprDepth > 0) paragraphs.lastOrNull()?.let { para ->
+                                para.hasDirect = true
+                                para.direct = docxIndentEm(saxAttr(attrs, "firstLineChars"),
+                                    saxAttr(attrs, "firstLine"), saxAttr(attrs, "hangingChars"),
+                                    saxAttr(attrs, "hanging"))
+                            }
+                            "t" -> show = true
+                            "br" -> body.appendLine()
+                            "tab" -> body.append('\t')
+                        }
                     }
+                    override fun characters(ch: CharArray, start: Int, length: Int) {
+                        if (!show) return
+                        val para = paragraphs.lastOrNull()
+                        if (para != null && !para.emitted) {
+                            var i = start
+                            val end = start + length
+                            var first = -1
+                            var existing = false
+                            while (i < end) {
+                                val c = ch[i]
+                                if (c == '　') { existing = true; first = i; break }
+                                if (!c.isWhitespace()) { first = i; break }
+                                i++
+                            }
+                            if (first >= 0) {
+                                if (!existing) {
+                                    val em = if (para.hasDirect) para.direct else {
+                                        val id = para.style
+                                        id?.let {
+                                            styles.styles[it] ?: styles.styles.entries
+                                                .firstOrNull { entry -> entry.key.equals(it, true) }?.value
+                                        } ?: styles.defaultIndent
+                                    }
+                                    body.append(indentSpaces(em))
+                                }
+                                para.emitted = true
+                            }
+                        }
+                        body.append(ch, start, length)
+                    }
+                    override fun endElement(uri: String, local: String, q: String) {
+                        when (local) {
+                            "t" -> show = false
+                            "pPr" -> if (pprDepth > 0) pprDepth--
+                            "p", "tr" -> {
+                                body.appendLine()
+                                if (local == "p") paragraphs.removeLastOrNull()
+                            }
+                            "tc", "td" -> body.append('\t')
+                        }
+                    }
+                })
+            } else {
+                val cssRules = mutableListOf<CssRule>()
+                val styleText = StringBuilder()
+                var inStyle = false
+                var pendingSpace = false
+                fun appendText(c: Char, block: EpubFrame?) {
+                    if (c == '​' || c == '﻿') return
+                    if (c == '　') {
+                        if (block != null && !block.emitted) {
+                            body.append(c)
+                            block.emitted = true
+                            pendingSpace = false
+                            return
+                        }
+                        if (pendingSpace) {
+                            val prev = body.lastOrNull()
+                            if (prev != null && prev != '\n' && prev != ' ' && prev != '\t' &&
+                                prev != '　' && !(cjkChar(prev) && cjkChar(c))) body.append(' ')
+                            pendingSpace = false
+                        }
+                        body.append(c)
+                        return
+                    }
+                    if (block != null && !block.emitted) {
+                        body.append(indentSpaces(block.indent)).append(c)
+                        block.emitted = true
+                        pendingSpace = false
+                        return
+                    }
+                    if (pendingSpace) {
+                        val prev = body.lastOrNull()
+                        if (prev != null && prev != '\n' && prev != ' ' && prev != '\t' &&
+                            prev != '　' && !(cjkChar(prev) && cjkChar(c))) body.append(' ')
+                        pendingSpace = false
+                    }
+                    body.append(c)
                 }
-            })
+                fun addCss(text: String) {
+                    if (text.isBlank()) return
+                    cssRules += parseCssRules(text).filter { "text-indent" in it.declarations }
+                    cssRules.sortBy { it.specificity }
+                }
+                val stack = ArrayList<EpubFrame>()
+                parse(path, object : DefaultHandler() {
+                    override fun startElement(uri: String, local: String, q: String, attrs: Attributes) {
+                        val tag = local.lowercase()
+                        if (tag == "body") show = true
+                        if (tag == "script" || tag == "style") hidden++
+                        if (tag == "br") {
+                            pendingSpace = false
+                            body.appendLine()
+                        }
+                        if (tag == "link") {
+                            val rel = saxAttr(attrs, "rel")?.lowercase().orEmpty()
+                            val href = saxAttr(attrs, "href")
+                            if ("stylesheet" in rel && href != null) {
+                                val cssPath = resolveFrom(path, href)
+                                val entry = cssPath?.let { zip.getEntry(it) }
+                                if (entry != null) {
+                                    budget -= entry.size
+                                    if (entry.size >= 0 && budget >= 0)
+                                        addCss(zip.getInputStream(entry).bufferedReader().use { it.readText() })
+                                }
+                            }
+                        }
+                        if (tag == "style") {
+                            inStyle = true
+                            styleText.setLength(0)
+                        }
+                        val id = saxAttr(attrs, "id")
+                        val classes = saxAttr(attrs, "class")?.split(Regex("\\s+"))
+                            ?.filter { it.isNotEmpty() }?.toSet() ?: emptySet()
+                        val frame = EpubFrame(tag, id, classes, tag in blockTags,
+                            stack.lastOrNull()?.indent ?: 0.0)
+                        if (cssRules.isNotEmpty()) {
+                            val path = stack + frame
+                            for (rule in cssRules) {
+                                if (!selectorMatches(rule.selector, path)) continue
+                                val value = rule.declarations["text-indent"] ?: continue
+                                cssIndentEm(value)?.let { frame.indent = it }
+                            }
+                        }
+                        saxAttr(attrs, "style")?.let { style ->
+                            parseDeclarations(style)["text-indent"]?.let { value ->
+                                cssIndentEm(value)?.let { frame.indent = it }
+                            }
+                        }
+                        stack.add(frame)
+                    }
+                    override fun characters(ch: CharArray, start: Int, length: Int) {
+                        if (inStyle) {
+                            styleText.append(ch, start, length)
+                            return
+                        }
+                        if (!show || hidden > 0) return
+                        val block = stack.lastOrNull { it.block }
+                        for (i in start until start + length) {
+                            val c = ch[i]
+                            when {
+                                c == '　' -> appendText(c, block)
+                                c.isWhitespace() || c == ' ' -> pendingSpace = true
+                                else -> appendText(c, block)
+                            }
+                        }
+                    }
+                    override fun endElement(uri: String, local: String, q: String) {
+                        val tag = local.lowercase()
+                        if (tag == "style") {
+                            inStyle = false
+                            addCss(styleText.toString())
+                        }
+                        if (tag == "script" || tag == "style") hidden--
+                        if (tag == "body") show = false
+                        when (tag) {
+                            "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "tr" -> {
+                                pendingSpace = false
+                                body.appendLine()
+                            }
+                            "tc", "td" -> {
+                                pendingSpace = false
+                                body.append('\t')
+                            }
+                        }
+                        if (stack.isNotEmpty()) stack.removeAt(stack.lastIndex)
+                    }
+                })
+            }
             body.appendLine()
         }
         if (type == "DOCX") chapter("word/document.xml") else {
@@ -159,7 +422,7 @@ fun readSections(file: File, type: String): List<String> {
                 chapter(ref.path.removePrefix("/"))
             }
         }
-        val plain = body.toString().trim()
+        val plain = body.toString().trim { it == ' ' || it == '\t' || it == '\n' || it == '\r' }
         if (plain.isEmpty() && layoutDoc(file,type).images.isNotEmpty())
             listOf("本书为图片内容，请点击顶部「图文」阅读。")
         else if(type=="EPUB") compactEpubSections(sections(plain))

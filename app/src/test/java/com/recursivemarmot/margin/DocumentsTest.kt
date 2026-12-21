@@ -139,8 +139,9 @@ class DocumentsTest {
 
     @Test fun shelfLayoutDefaults(){
         assertEquals(3,shelfColumns(null))
-        assertEquals(3,shelfColumns(5))
-        for(i in 1..4) assertEquals(i,shelfColumns(i))
+        assertEquals(1,shelfColumns(1))
+        assertEquals(3,shelfColumns(3))
+        for(i in listOf(0,2,4,5)) assertEquals(3,shelfColumns(i))
     }
 
     @Test fun epubCovers(){
@@ -195,6 +196,67 @@ class DocumentsTest {
         val flow=EpubText(compactEpubSections(source))
         assertEquals(original,flow.slice(0,flow.length))
         assertEquals(original.substring(307,1122),flow.slice(307,1122))
+    }
+
+    @Test fun epubPreservesFirstLineIndent(){
+        val file=archive(
+            "META-INF/container.xml" to """<container><rootfile full-path="OPS/book.opf"/></container>""",
+            "OPS/book.opf" to """<package><manifest>
+                <item id="c" href="text/c.xhtml"/><item id="css" href="styles/book.css"/>
+                </manifest><spine><itemref idref="c"/></spine></package>""",
+            "OPS/text/c.xhtml" to """<html><head><link rel="stylesheet" href="../styles/book.css"/></head>
+                <body><p class="indent">第一段</p><p>　　第二段</p>
+                <p style="text-indent:2em">第三段</p></body></html>""",
+            "OPS/styles/book.css" to """.indent { text-indent: 2em; }""")
+        assertEquals("　　第一段\n　　第二段\n　　第三段",readSections(file,"EPUB").single())
+        val rich=layoutDoc(file,"EPUB")
+        assertTrue(rich.html,rich.html.contains("text-indent:2em"))
+    }
+
+    @Test fun readerIndentModes(){
+        assertEquals("　　第一段\n　　第二段",
+            applyReaderIndent(listOf("第一段\n","第二段"),1).joinToString(""))
+        assertEquals("　　已有\n　　无缩进",
+            applyReaderIndent(listOf("　　已有\n","无缩进"),1).joinToString(""))
+        assertEquals("　　前半后半",
+            applyReaderIndent(listOf("前半","后半"),1).joinToString(""))
+        assertEquals("第一段\n第二段",
+            applyReaderIndent(listOf("　　第一段\n　　","  第二段"),2).joinToString(""))
+    }
+
+    @Test fun compactKeepsIdeographicIndent(){
+        assertEquals("　　正文\n　　下一段",
+            compactEpubSections(listOf("　　正文\n　　","下一段")).joinToString(""))
+    }
+
+    @Test fun wordFirstLineIndent(){
+        val file=archive(
+            "word/document.xml" to """<w:document xmlns:w="urn:w"><w:body>
+                <w:p><w:pPr><w:ind w:firstLineChars="200"/></w:pPr><w:r><w:t>第一段</w:t></w:r></w:p>
+                <w:p><w:pPr><w:pStyle w:val="Body"/></w:pPr><w:r><w:t>第二段</w:t></w:r></w:p>
+                <w:p><w:r><w:t>无缩进</w:t></w:r></w:p>
+                </w:body></w:document>""",
+            "word/styles.xml" to """<w:styles xmlns:w="urn:w"><w:style w:type="paragraph" w:styleId="Body">
+                <w:pPr><w:ind w:firstLine="480"/></w:pPr></w:style></w:styles>""")
+        assertEquals("　　第一段\n　　第二段\n无缩进",readSections(file,"DOCX").single())
+        val rich=layoutDoc(file,"DOCX")
+        assertTrue(rich.html,rich.html.contains("text-indent:2em"))
+    }
+
+    @Test fun epubEnglishHardWrappedLines(){
+        val file=archive(
+            "META-INF/container.xml" to """<container><rootfile full-path="OPS/book.opf"/></container>""",
+            "OPS/book.opf" to """<package><manifest><item id="c" href="c.xhtml"/></manifest>
+                <spine><itemref idref="c"/></spine></package>""",
+            "OPS/c.xhtml" to """<html><body>
+                <p>Hello
+                    world    again</p>
+                <p>Hello <em>world</em>
+                today</p>
+                <p>line<br/>break</p>
+            </body></html>""")
+        assertEquals("Hello world again\nHello world today\nline\nbreak",
+            readSections(file,"EPUB").single())
     }
 
     @Test fun epubSpine() {

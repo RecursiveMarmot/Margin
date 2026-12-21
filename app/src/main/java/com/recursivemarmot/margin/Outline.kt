@@ -81,6 +81,17 @@ internal fun visibleRows(rows:List<Chapter>,closed:Set<Int>):List<Int> = buildLi
     }
 }
 
+internal fun chaptersFromPages(pages:List<String>):List<Chapter> {
+    val stack=HeadingStack()
+    val found=mutableListOf<Chapter>()
+    pages.forEachIndexed { i,text ->
+        text.lineSequence().map { it.trim() }.filter(::headingLine).take(3).forEach { title ->
+            if(found.lastOrNull()?.title!=title) found+=Chapter(title,i,stack.level(title))
+        }
+    }
+    return found
+}
+
 // Some generators drop byte 0x09 even inside a UTF-16 code unit.
 // Accept a repair only if the entire reconstructed heading occurs on the target page.
 internal fun brokenUtf16(bytes:ByteArray)=bytes.size in 5..402 && bytes[0]==0xfe.toByte() && bytes[1]==0xff.toByte() &&

@@ -24,6 +24,35 @@ import java.util.zip.ZipFile
 
 data class LayoutDoc(val html:String, val images:List<String>)
 
+// Merge stylesheet and inline paragraph styles into the sanitized HTML. Jsoup.clean
+// drops stylesheet rules and the body wrapper, so apply them to elements first.
+private fun applyCssStyles(document:Element, body:Element, rules:List<CssRule>) {
+    val allowed = setOf("text-indent","text-align","font-weight","font-style","vertical-align")
+    val inherited = setOf("text-indent","text-align","font-weight","font-style")
+    val styled = LinkedHashMap<Element,LinkedHashMap<String,String>>()
+    for(rule in rules.sortedBy { it.specificity }) {
+        val declarations = rule.declarations.filterKeys { it in allowed }
+        if(declarations.isEmpty()) continue
+        val selected = runCatching { document.select(rule.selector) }.getOrNull() ?: continue
+        for(el in selected) styled.getOrPut(el) { LinkedHashMap() }.putAll(declarations)
+    }
+    for(el in document.select("[style]")) {
+        val declarations = parseDeclarations(el.attr("style")).filterKeys { it in allowed }
+        if(declarations.isNotEmpty()) styled.getOrPut(el) { LinkedHashMap() }.putAll(declarations)
+    }
+    val rootStyle = LinkedHashMap<String,String>()
+    for(ancestor in listOfNotNull(document.selectFirst("html"), body)) {
+        styled[ancestor]?.filterKeys { it in inherited }?.let { rootStyle.putAll(it) }
+    }
+    if(rootStyle.isNotEmpty()) for(child in body.children()) {
+        val declarations = styled.getOrPut(child) { LinkedHashMap() }
+        for((key,value) in rootStyle) if(key !in declarations) declarations[key]=value
+    }
+    for((el,declarations) in styled) {
+        el.attr("style",declarations.entries.joinToString(";") { "${it.key}:${it.value}" })
+    }
+}
+
 fun layoutDoc(file:File,type:String):LayoutDoc = ZipFile(file).use { zip ->
     var remaining = 8L*1024*1024
     val images = mutableListOf<String>()
@@ -33,6 +62,12 @@ fun layoutDoc(file:File,type:String):LayoutDoc = ZipFile(file).use { zip ->
         require(entry.size >= 0 && remaining >= 0)
         val raw = zip.getInputStream(entry).bufferedReader().use { it.readText() }
         return Jsoup.parse(raw,"",Parser.xmlParser())
+    }
+    fun cssText(path:String):String {
+        val entry = zip.getEntry(path) ?: return ""
+        remaining -= entry.size
+        require(entry.size >= 0 && remaining >= 0)
+        return zip.getInputStream(entry).bufferedReader().use { it.readText() }
     }
     fun resolve(base:String,ref:String):String {
         val target = URI(null,null,"/$base",null).resolve(ref.replace(" ","%20"))
@@ -55,7 +90,8 @@ fun layoutDoc(file:File,type:String):LayoutDoc = ZipFile(file).use { zip ->
             .addAttributes(":all","style").removeAttributes("a","href")
         manifest.select("itemref").joinToString("\n") { item ->
             val path = resolve(opf,items.getValue(item.attr("idref")))
-            val body = xml(path).selectFirst("body") ?: return@joinToString ""
+            val document = xml(path)
+            val body = document.selectFirst("body") ?: return@joinToString ""
             body.select("img,image").forEach {
                 val src = picture(path,it.attr("src").ifBlank { it.attr("xlink:href") })
                 if (src.isBlank()) it.replaceWith(Element("small").text("［图片不可用］"))
@@ -74,6 +110,17 @@ fun layoutDoc(file:File,type:String):LayoutDoc = ZipFile(file).use { zip ->
                 if(prev==null || next==null || prev is Element && (prev.isBlock || prev.normalName()=="br") ||
                     next is Element && next.isBlock || parent.normalName()=="body") br.remove()
             }
+            val chapterCss = buildString {
+                for(style in document.select("style")) append('\n').append(style.wholeText())
+                for(link in document.select("link")) {
+                    if("stylesheet" !in link.attr("rel").lowercase()) continue
+                    val href = link.attr("href")
+                    if(href.isEmpty()) continue
+                    val cssPath = runCatching { resolve(path,href) }.getOrNull() ?: continue
+                    append('\n').append(cssText(cssPath))
+                }
+            }
+            applyCssStyles(document,body,parseCssRules(chapterCss))
             body.select("[style]").forEach { el ->
                 val safe = el.attr("style").split(';').filter {
                     Regex("""(?i)\s*(text-align|text-indent|font-weight|font-style|vertical-align)\s*:\s*[-. a-z0-9%]+""").matches(it)
@@ -87,6 +134,8 @@ fun layoutDoc(file:File,type:String):LayoutDoc = ZipFile(file).use { zip ->
         val refs = if (zip.getEntry("word/_rels/document.xml.rels") != null)
             xml("word/_rels/document.xml.rels").select("Relationship").associate { it.attr("Id") to it.attr("Target") }
             else emptyMap()
+        val docStyles = if (zip.getEntry("word/styles.xml") != null)
+            docxStyles(xml("word/styles.xml")) else DocxStyles(null, emptyMap())
         val body = xml(path).getElementsByTag("w:body").first()!!
         fun Element.child(name:String) = children().firstOrNull { it.tagName()=="w:$name" }
         fun Element.prop(name:String) = child(name)?.attr("w:val").orEmpty()
@@ -119,7 +168,12 @@ fun layoutDoc(file:File,type:String):LayoutDoc = ZipFile(file).use { zip ->
                     }
                     val align = props?.prop("jc")?.takeIf { it in listOf("center","right","left") } ?: "start"
                     val bullet = if (props?.child("numPr") != null) "• " else ""
-                    "<$tag style='text-align:$align'>$bullet"+inside()+"</$tag>"
+                    val indent = paragraphIndentEm(props,docStyles)
+                    val css = buildString {
+                        append("text-align:").append(align)
+                        if (indent != null && indent > 0) append(";text-indent:").append(cssEm(indent))
+                    }
+                    "<$tag style='$css'>$bullet"+inside()+"</$tag>"
                 }
                 "r" -> {
                     val p = e.child("rPr")
@@ -148,7 +202,7 @@ private class ColumnReader(ctx:android.content.Context):WebView(ctx) {
 
 @Composable
 fun RichView(file:File,type:String,night:Boolean,size:Int,paper:Int,font:Int,leading:Double,gutter:Int,
-             paged:Boolean=false,tapMode:Int=0) {
+             paged:Boolean=false,tapMode:Int=0,indent:Int=0) {
     var doc by remember(file) { mutableStateOf<LayoutDoc?>(null) }
     var failed by remember(file) { mutableStateOf(false) }
     LaunchedEffect(file) {
@@ -178,6 +232,11 @@ fun RichView(file:File,type:String,night:Boolean,size:Int,paper:Int,font:Int,lea
     val bg = if (night) "#191918" else "#"+papers.getOrElse(paper){papers.first()}.toString(16).takeLast(6)
     val family=listOf("serif","sans-serif","monospace").getOrElse(font){"serif"}
     val ink = if (night) "#d1cdc4" else "#242321"
+    val indentStyle=when(indent) {
+        1 -> "p{text-indent:2em!important}"
+        2 -> "p{text-indent:0!important}"
+        else -> ""
+    }
     val epubStyle=if(type=="EPUB") """
         p,div,section,figure,pre{margin:0;padding:0}
         p+p{margin-top:.28em}
@@ -187,6 +246,7 @@ fun RichView(file:File,type:String,night:Boolean,size:Int,paper:Int,font:Int,lea
         img{max-width:100%!important;height:auto!important;object-fit:contain}
         pre{white-space:pre-wrap}
     """ else ""
+    val indentCss=if(type in listOf("EPUB","DOCX")) indentStyle else ""
     BoxWithConstraints(Modifier.fillMaxSize()){
     val columnHeight=(maxHeight.value.toInt()-22).coerceAtLeast(1)
     val pageStyle=if(paged) """
@@ -197,7 +257,7 @@ fun RichView(file:File,type:String,night:Boolean,size:Int,paper:Int,font:Int,lea
         table{display:table;width:100%;table-layout:fixed;overflow-wrap:anywhere}
         td,th{padding:2px;min-width:0}
     """ else ""
-    key(night,size,paper,font,leading,gutter,paged,columnHeight,tapMode) {
+    key(night,size,paper,font,leading,gutter,paged,columnHeight,tapMode,indent) {
         AndroidView(modifier=Modifier.fillMaxSize().clipToBounds(),factory={ ctx ->
             ColumnReader(ctx).apply {
                 if(paged) {
@@ -264,7 +324,7 @@ fun RichView(file:File,type:String,night:Boolean,size:Int,paper:Int,font:Int,lea
                     <style>body{background:$bg;color:$ink;font:${size}px $family;margin:16px ${gutter}px;line-height:$leading;overflow-wrap:anywhere}
                     img{display:block;max-width:100%;height:auto;margin:auto}table{border-collapse:collapse;display:block;overflow:auto}
                     td,th{border:1px solid #888;padding:6px;min-width:4em}td p{margin:0}blockquote{margin:1em;border-left:3px solid #579ddd;padding-left:1em}
-                    h1{font-size:1.5em}h2{font-size:1.3em}pre{white-space:pre-wrap}$epubStyle$pageStyle</style>"""
+                    h1{font-size:1.5em}h2{font-size:1.3em}pre{white-space:pre-wrap}$indentCss$epubStyle$pageStyle</style>"""
                 loadDataWithBaseURL("https://book.invalid/",head+layout.html,"text/html","UTF-8",null)
             }
         },onRelease={ if(reader===it) reader=null; it.destroy() })

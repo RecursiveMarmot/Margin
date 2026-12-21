@@ -1,6 +1,8 @@
 package com.recursivemarmot.margin
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -10,6 +12,7 @@ import androidx.compose.foundation.gestures.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.pager.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -24,13 +27,31 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.layout.*
 import androidx.compose.ui.text.*
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.*
 import androidx.datastore.preferences.core.*
 import kotlinx.coroutines.*
 import java.io.*
+
+@Composable
+private fun rememberClockAndBattery():Pair<String,Int> {
+    val context=LocalContext.current
+    val format=remember { java.text.SimpleDateFormat("HH:mm",java.util.Locale.getDefault()) }
+    fun battery():Int = runCatching {
+        (context.getSystemService(android.content.Context.BATTERY_SERVICE) as android.os.BatteryManager)
+            .getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
+    }.getOrDefault(-1)
+    return produceState(format.format(java.util.Date()) to battery()) {
+        while(true) {
+            delay(15_000)
+            value=format.format(java.util.Date()) to battery()
+        }
+    }.value
+}
 
 @Composable
 fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, options: Preferences) {
@@ -77,13 +98,27 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
     var rich by rememberSaveable { mutableStateOf(false) }
     val epub = book.type=="EPUB"
     val formatted = book.type in listOf("EPUB","DOCX")
-    var pages by remember { mutableStateOf<List<String>?>(null) }
+    val indentMode = options[intPreferencesKey("readerIndent")] ?: 0
+    var rawPages by remember { mutableStateOf<List<String>?>(null) }
+    val pages = remember(rawPages,indentMode,isPdf) {
+        val source = rawPages ?: return@remember null
+        if(isPdf) source else applyReaderIndent(source,indentMode)
+    }
     var error by remember { mutableStateOf(false) }
     var page by rememberSaveable { mutableIntStateOf(book.page) }
     var editor by remember { mutableStateOf<Note?>(null) }
     var selectedPage by remember { mutableIntStateOf(book.page) }
     var selected by remember { mutableStateOf("") }
     var settings by rememberSaveable { mutableStateOf(false) }
+    var menu by rememberSaveable { mutableIntStateOf(MENU_TOC) }
+    var details by remember { mutableStateOf(false) }
+    var autoTurn by remember { mutableStateOf(false) }
+    val sessionSeconds by produceState(0,book.id) {
+        while(true) { delay(1000); value++ }
+    }
+    val noteExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri ->
+        if(uri!=null) vm.export(uri)
+    }
     var zoom by remember { mutableStateOf(false) }
     var show by rememberSaveable { mutableStateOf(!isPdf || converting) }
     val tapMode = options[intPreferencesKey("tapMode")] ?: 0
@@ -146,12 +181,12 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
     BackHandler {
         when {
             select || selected.isNotEmpty() -> clearSelection()
-            isPdf && show -> show = false
+            show && !rich -> show = false
             else -> leave()
         }
     }
     LaunchedEffect(book.id) {
-        if (!isPdf) try { pages = withContext(Dispatchers.IO) { readSections(file, book.type) } }
+        if (!isPdf) try { rawPages = withContext(Dispatchers.IO) { readSections(file, book.type) } }
         catch (e: IOException) { error = true }
         catch (e: Exception) { if (isActive) error = true }
     }
@@ -162,9 +197,47 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
         zoom = false
         vm.position(book.id,page)
     }
+    LaunchedEffect(pages,book.id) {
+        val loaded=pages ?: return@LaunchedEffect
+        if(isPdf) return@LaunchedEffect
+        indexRows=chaptersFromPages(loaded)
+        indexReady=true
+    }
+    val (clock,battery)=rememberClockAndBattery()
+    val activeChapter=remember(indexRows,page) {
+        indexRows.withIndex().filter { it.value.page<=page }
+            .maxByOrNull { it.value.page.toLong()*100000+it.index }?.value
+    }
+    val chapterPercent=remember(indexRows,activeChapter,page,book.total) {
+        val chapter=activeChapter
+        val start=chapter?.page ?: 0
+        val end=if(chapter==null) book.total else indexRows.dropWhile { it!==chapter }
+            .drop(1).firstOrNull { it.page>chapter.page }?.page ?: book.total
+        val span=(end-start).coerceAtLeast(1)
+        (((page.coerceAtLeast(start)-start+1f)/span)*100).toInt().coerceIn(0,100)
+    }
     Column(Modifier.fillMaxSize().background(bg)) {
+        @Composable fun topStatus() {
+            Row(Modifier.fillMaxWidth().background(bg).padding(horizontal=14.dp,vertical=4.dp),
+                verticalAlignment=Alignment.CenterVertically) {
+                Text("$chapterPercent%",Modifier.width(52.dp),fontSize=11.sp,color=ink.copy(alpha=.62f))
+                Text(activeChapter?.title ?: book.title,Modifier.weight(1f),fontSize=12.sp,
+                    color=ink.copy(alpha=.72f),textAlign=TextAlign.Center,maxLines=1,overflow=TextOverflow.Ellipsis)
+                Text(clock,Modifier.width(52.dp),fontSize=11.sp,color=ink.copy(alpha=.62f),
+                    textAlign=TextAlign.End)
+            }
+        }
+        @Composable fun bottomStatus() {
+            Box(Modifier.fillMaxWidth().background(bg).padding(horizontal=14.dp,vertical=4.dp)) {
+                Text(book.title,Modifier.align(Alignment.Center).padding(horizontal=48.dp),
+                    fontSize=11.sp,color=ink.copy(alpha=.68f),textAlign=TextAlign.Center,
+                    maxLines=1,overflow=TextOverflow.Ellipsis)
+                Text(if(battery in 0..100) "$battery%" else "--",Modifier.align(Alignment.CenterEnd),
+                    fontSize=11.sp,color=ink.copy(alpha=.62f))
+            }
+        }
         @Composable fun header() {
-            Row(Modifier.fillMaxWidth().background(colors.surface).padding(horizontal=6.dp,vertical=4.dp).pointerInput(Unit) {},
+            Row(Modifier.fillMaxWidth().background(bg).padding(horizontal=6.dp,vertical=4.dp).pointerInput(Unit) {},
                 verticalAlignment = Alignment.CenterVertically) {
                 action(Icons.AutoMirrored.Outlined.ArrowBack,"返回",::leave)
                 Text(book.title, Modifier.weight(1f),maxLines = 1,overflow = TextOverflow.Ellipsis)
@@ -184,8 +257,9 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                 if (rich) action(Icons.Outlined.TextFields,"主题与排版") { settings = true }
             }
         }
-        if (!isPdf && show) header()
-        if (rich) RichView(file,book.type,night,size,paper,fontIndex,leading,gutter.value.toInt(),epub && !scroll,tapMode) else key(scroll,reading) {
+        if (rich) { if (show) header() }
+        else if (!isPdf && !show) topStatus()
+        if (rich) RichView(file,book.type,night,size,paper,fontIndex,leading,gutter.value.toInt(),epub && !scroll,tapMode,indentMode) else key(scroll,reading) {
             val epubPaged = epub && !scroll
             val pagedText = (reading || epub) && !scroll
             val flow = remember(pages,epubPaged) { if(epubPaged) pages?.let(::EpubText) else null }
@@ -197,7 +271,6 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
             val sheetIndex = sheets.indexOfLast { it.start <= anchor }.coerceAtLeast(0)
             val pager = rememberPagerState(initialPage = page) { book.total }
             val list = rememberLazyListState(initialFirstVisibleItemIndex = page)
-            var navigating by remember { mutableStateOf(false) }
             var previousPage by rememberSaveable { mutableIntStateOf(-1) }
             var previousOffset by rememberSaveable { mutableIntStateOf(0) }
             fun jump(target: Int, offset: Int = 0) {
@@ -235,9 +308,24 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                 } else return
                 selected = ""
             }
+            fun restoreLast() {
+                if(previousPage !in 0 until book.total) return
+                jump(previousPage,previousOffset)
+                previousPage = -1
+            }
+            val autoTurnActive by rememberUpdatedState(autoTurn)
+            val autoTurnStep by rememberUpdatedState<(Int) -> Unit> { turn(it) }
+            LaunchedEffect(autoTurn) {
+                while(autoTurn) {
+                    delay(15000)
+                    if(!autoTurnActive) break
+                    autoTurnStep(1)
+                }
+            }
             fun tap(direction: Int) {
                 when {
                     select || selected.isNotEmpty() -> clearSelection()
+                    show -> show = false
                     direction == 0 || tapMode == 2 || scroll -> show = !show
                     else -> {
                         if(!epub) show = false
@@ -245,7 +333,7 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                     }
                 }
             }
-            ReadingDeviceControls(volume && !scroll && !settings && !assistant && !navigating &&
+            ReadingDeviceControls(volume && !scroll && !(show && !rich) && !settings && !assistant &&
                 editor==null && !select && selected.isEmpty(),brightness) { turn(it) }
             LaunchedEffect(scroll) {
                 if (pagedText) return@LaunchedEffect
@@ -439,7 +527,7 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                     .pointerInput(Unit) { awaitEachGesture {
                         touchY=awaitFirstDown(false,PointerEventPass.Initial).position.y/this.size.height
                         figureDown=false
-                    } }.then(if (reading || epubPaged) Modifier.pointerInput(scroll) {
+                    } }.then(if (!isPdf || reading || epubPaged) Modifier.pointerInput(scroll) {
                     observeReadingTaps { if(!figureDown) onTextTap(it) }
                 } else Modifier)) {
                     when {
@@ -464,96 +552,151 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
             if (assistant) Assistant(vm,book,page,if(original) selection.joinToString("") { it.text } else selected,
                 selection.filter { it.w>0 }.joinToString(";") { it.box() },
                 navigate={ ref -> assistant=false; seek(ref.page) },close={ assistant=false })
-            LaunchedEffect(navigating) { if(navigating && !indexReady) indexing=true }
-            if (navigating) PageNavigator(page,book.total,notes,previousPage,indexRows,indexing,indexReady,{if(!indexReady) indexing=true},{ navigating=false; editor=it },{
-                navigating=false
-                if (isPdf) show=false
-                jump(previousPage,previousOffset)
-                previousPage = -1
-            },{ navigating=false }) {
-                navigating=false
-                clearSelection()
-                seek(it)
+            val quote = if (original) selection.joinToString("") { it.text } else selected
+            @Composable fun selectionBar() {
+                val clip = androidx.compose.ui.platform.LocalClipboardManager.current
+                val note = Note(marker=marker,startOffset=if(original) -1 else quoteStart,book=book.id,title=book.title,
+                    page=if(original) page else selectedPage,quote=quote,thought="",bookmark=false,
+                    regions=selection.filter { it.w > 0 }.joinToString(";") { it.box() })
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(topStart=24.dp,topEnd=24.dp))
+                    .background(bg).padding(vertical=4.dp)) {
+                    MarkColors(marker) { marker=it }
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        verticalAlignment=Alignment.CenterVertically) {
+                        TextButton({ clip.setText(AnnotatedString(quote)); clearSelection(); if(isPdf) show=false }) { Text("复制") }
+                        TextButton({ vm.save(note); clearSelection(); if(isPdf) show=false }) { Text("高亮") }
+                        TextButton({ editor=note; clearSelection() }) { Text("批注") }
+                        TextButton({ assistant=true }) { Text("翻译 / AI") }
+                        TextButton({ clearSelection() }) { Text("取消") }
+                    }
+                }
             }
-            var drag by remember { mutableFloatStateOf(-1f) }
-            @Composable fun controls() {
-                Column(Modifier.fillMaxWidth().background(colors.surface,androidx.compose.foundation.shape.RoundedCornerShape(topStart=22.dp,topEnd=22.dp)).pointerInput(Unit) {}) {
-                    if (show) {
-                        if (converting) Row(Modifier.fillMaxWidth().padding(horizontal=16.dp),verticalAlignment=Alignment.CenterVertically) {
-                            Text(progress,Modifier.weight(1f),fontSize=13.sp)
-                            TextButton({ converting = false; progress = "已停止 · 已识别内容保留" }) { Text("停止转换") }
+            val themeMode = options[intPreferencesKey("theme")] ?: 0
+            @Composable fun menuOverlay() {
+                CompositionLocalProvider(LocalReaderBackground provides bg,LocalReaderCollapse provides { show=false }) {
+                Column(Modifier.fillMaxWidth()) {
+                    if (converting) Row(Modifier.fillMaxWidth().background(bg)
+                        .padding(horizontal=16.dp,vertical=6.dp),verticalAlignment=Alignment.CenterVertically) {
+                        Text(progress,Modifier.weight(1f),fontSize=13.sp)
+                        TextButton({ converting=false; progress="已停止 · 已识别内容保留" }) { Text("停止转换") }
+                    }
+                    if (quote.isNotEmpty()) selectionBar() else {
+                        when(menu) {
+                            MENU_TOC -> DirectoryPanel(indexRows,page,book.total,notes,indexing,indexReady,
+                                { indexing=true },
+                                { target -> jump(target); show=false },
+                                {
+                                    if(mark==null) vm.save(Note(book=book.id,title=book.title,page=page,
+                                        quote="",thought="",bookmark=true)) else vm.delete(mark)
+                                }, mark!=null,
+                                { show=false; editor=it }, previousPage, {
+                                    restoreLast(); show=false
+                                })
+                            MENU_NOTES -> NotesPanel(book,file,notes,sessionSeconds/60,
+                                { show=false; editor=it },
+                                { show=false; editor=Note(book=book.id,title=book.title,page=page,quote="",thought="",bookmark=false) },
+                                { show=false; assistant=true },
+                                { noteExport.launch("Margin-笔记.md") },
+                                rich,formatted,{ rich=true; show=true },mark!=null,
+                                {
+                                    if(mark==null) vm.save(Note(book=book.id,title=book.title,page=page,
+                                        quote="",thought="",bookmark=true)) else vm.delete(mark)
+                                })
+                            MENU_PROGRESS -> ProgressPanel(page,book.total,notes.size,sessionSeconds/60,
+                                activeChapter?.title,chapterPercent,previousPage,autoTurn,
+                                { target -> jump(target); show=false },
+                                { restoreLast(); show=false },
+                                { autoTurn=!autoTurn; if(autoTurn) show=false },
+                                { details=true })
+                            MENU_THEME -> ThemePanel(themeMode,night,paper,brightness,original,darken,trim,
+                                { vm.set("theme",it) },
+                                { vm.set("paper",it); if(night) vm.set("theme",1) },
+                                { brightness=it },
+                                { vm.set("dim",if(it) 1 else 0) },
+                                { vm.set("trimPdf",if(it) 1 else 0) })
+                            else -> FormatPanel(!original,size,{ vm.set("size",it) },
+                                margin,{ vm.set("readerMargin",it) },
+                                spacing,{ vm.set("readerLeading",it) },
+                                fontIndex,{ vm.set("readerFont",it) },
+                                indentMode,{ vm.set("readerIndent",it) },
+                                {
+                                    vm.set("size",19); vm.set("readerFont",0); vm.set("readerLeading",1)
+                                    vm.set("readerMargin",1); vm.set("paper",0); vm.set("readerIndent",0)
+                                },
+                                header = {
+                                    if(isPdf) Segment(listOf("原版","图文重排","纯文字"),
+                                        if(!reading) 0 else if(plain) 2 else 1) {
+                                        if(it!=0) vm.set("plain:"+book.id,if(it==2) 1 else 0)
+                                        if((it!=0)!=reading) switchMode(it!=0)
+                                    }
+                                },
+                                pageSettings = {
+                                    if(!scroll && !rich) {
+                                        Text("翻页效果")
+                                        Segment(if(reading) listOf("平移","即时","淡入") else listOf("平移","即时"),motion) { vm.set("motion",it) }
+                                    }
+                                    Group {
+                                        ToggleRow("音量键翻页",volume) { vm.set("volumeTurn",if(it) 1 else 0) }
+                                        ToggleRow("左边缘滑动调亮度",light) { vm.set("swipeLight",if(it) 1 else 0) }
+                                    }
+                                    if(!rich || epub) {
+                                        Text("翻页方式")
+                                        Segment(listOf(if(original) "单页全屏" else "左右分页","上下滚动"),if(scroll) 1 else 0) {
+                                            vm.set(modeKey,it)
+                                        }
+                                    }
+                                    if((isPdf || epub) && !scroll) {
+                                        Text("点按翻页")
+                                        Segment(listOf("右侧下一页","左侧下一页","仅滑动"),tapMode) { vm.set("tapMode",it) }
+                                    }
+                                    if(isPdf) Group {
+                                        Entry(Icons.Outlined.DocumentScanner,if(converting) "停止转换" else "转换全书为阅读文本",
+                                            progress.ifEmpty { "本机识别，保留原件。退出本书后停止处理。" }) {
+                                            if(!converting) switchMode(true) else progress="已停止 · 已识别内容保留"
+                                            converting=!converting
+                                        }
+                                    }
+                                })
                         }
-                        val quote = if (original) selection.joinToString("") { it.text } else selected
-                        if (quote.isNotEmpty()) {
-                            val clip = androidx.compose.ui.platform.LocalClipboardManager.current
-                            val note = Note(marker=marker,startOffset=if(original) -1 else quoteStart,book=book.id,title=book.title,page=if(original) page else selectedPage,quote=quote,thought="",bookmark=false,
-                                regions=selection.filter { it.w > 0 }.joinToString(";") { it.box() })
-                            MarkColors(marker) { marker=it }
-                            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                verticalAlignment = Alignment.CenterVertically) {
-                                TextButton({ clip.setText(AnnotatedString(quote)); clearSelection(); if(isPdf) show=false }) { Text("复制") }
-                                TextButton({ vm.save(note); clearSelection(); if(isPdf) show=false }) { Text("高亮") }
-                                TextButton({ editor=note; clearSelection() }) { Text("批注") }
-                                TextButton({ assistant=true }) { Text("翻译 / AI") }
-                                TextButton({ clearSelection() }) { Text("取消") }
-                            }
-                        } else {
-
-                            Row(Modifier.fillMaxWidth().padding(horizontal=8.dp),verticalAlignment=Alignment.CenterVertically) {
-                                action(Icons.Outlined.ChevronLeft,"上一页") { turn(-1) }
-                                if (book.total>1) Slider(value=if(drag>=0) drag else page.toFloat(),
-                                    onValueChange={ drag=it },valueRange=0f..(book.total-1).toFloat(),
-                                    onValueChangeFinished={ if(drag>=0) seek(drag.toInt()); drag=-1f },
-                                    modifier=Modifier.weight(1f),
-                                    colors=SliderDefaults.colors(inactiveTrackColor=colors.surfaceVariant))
-                                else Spacer(Modifier.weight(1f))
-                                Column(Modifier.clickable { navigating=true }.padding(horizontal=8.dp),
-                                    horizontalAlignment=Alignment.CenterHorizontally) {
-                                    Text((if(epubPaged) "位置 " else "")+(if(drag<0) page+1 else drag.toInt()+1)+" / "+book.total,fontSize=13.sp)
-                                    if (pagedText && sheets.size>1 && drag<0)
-                                        Text("第 "+(sheetIndex+1)+"/"+sheets.size+" 屏",fontSize=11.sp,color=colors.onSurfaceVariant)
-                                }
-                                action(Icons.Outlined.ChevronRight,"下一页") { turn(1) }
-                            }
-                            HorizontalDivider(Modifier.padding(horizontal=18.dp),color=colors.outlineVariant)
-                            Row(Modifier.fillMaxWidth().padding(vertical=3.dp),horizontalArrangement=Arrangement.SpaceEvenly) {
-                                Tool(Icons.Outlined.List,"目录") { navigating=true }
-                                Tool(Icons.Outlined.TextFields,"主题") { settings=true }
-                                Tool(Icons.Outlined.Edit,"笔记") {
-                                    editor=Note(book=book.id,title=book.title,page=page,quote="",thought="",bookmark=false)
-                                }
-                                Tool(Icons.Outlined.AutoAwesome,"助手") { assistant=true }
-                                if (!isPdf) Tool(Icons.Outlined.Fullscreen,"隐藏") { show=false }
+                        ReadingMenuBar(menu) { picked ->
+                            if(picked==menu) show=false
+                            else {
+                                menu=picked
+                                if(picked==MENU_TOC && !indexReady && isPdf) indexing=true
                             }
                         }
-                    } else if (!isPdf) Text("位置 " + (page + 1) + " / " + book.total + "     展开工具栏",
-                        Modifier.fillMaxWidth().clickable { show = true }.padding(14.dp),
-                        fontSize = 12.sp,color = colors.onSurfaceVariant)
+                    }
+                }
                 }
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 body()
-                if (isPdf && show) {
-                    if (drag>=0) Column(Modifier.align(Alignment.Center),horizontalAlignment=Alignment.CenterHorizontally) {
-                        PagePreview(file,drag.toInt(),book.total)
-                        indexRows.lastOrNull { it.page<=drag.toInt() }?.let {
-                            Text(it.title,Modifier.background(colors.surface).padding(8.dp),maxLines=1)
-                        }
-                    }
-                    if (select || selected.isNotEmpty()) {
-                        Surface(modifier=Modifier.align(if(touchY>.50f) Alignment.TopCenter else Alignment.BottomCenter)
+                if(show && !rich) {
+                    if(isPdf && quote.isEmpty()) header()
+                    if(quote.isNotEmpty()) {
+                        if(isPdf) Surface(modifier=Modifier.align(if(touchY>.50f) Alignment.TopCenter else Alignment.BottomCenter)
                             .padding(horizontal=12.dp,vertical=20.dp).widthIn(max=420.dp),
-                            shape=androidx.compose.foundation.shape.RoundedCornerShape(20.dp),shadowElevation=9.dp) { controls() }
+                            shape=RoundedCornerShape(20.dp),shadowElevation=9.dp) { selectionBar() }
+                        else Box(Modifier.align(Alignment.BottomCenter)) { selectionBar() }
                     } else {
-                        header()
-                        Box(Modifier.align(Alignment.BottomCenter)) { controls() }
+                        Box(Modifier.align(Alignment.BottomCenter)) { menuOverlay() }
                     }
                 }
             }
-            if (!isPdf) controls()
+            if (!isPdf && !show && !rich) bottomStatus()
         }
     }
     editor?.let { n -> NoteDialog(vm,n,notes.any { it.id==n.id }) { editor = null } }
+    if (details) AlertDialog(onDismissRequest={ details=false },title={ Text("阅读明细") },
+        text={ Column(verticalArrangement=Arrangement.spacedBy(6.dp)) {
+            Text(book.title,fontWeight=FontWeight.SemiBold)
+            activeChapter?.let { Text("当前章节：${it.title}",fontSize=14.sp) }
+            Text("位置：第 ${page+1} / ${book.total} 页",fontSize=14.sp)
+            Text("章节进度：$chapterPercent%",fontSize=14.sp)
+            Text("本次阅读：${(sessionSeconds/60).coerceAtLeast(1)} 分钟",fontSize=14.sp)
+            Text("笔记与书签：${notes.size} 条",fontSize=14.sp)
+        } },
+        confirmButton={ TextButton({ details=false }) { Text("关闭") } })
     if (settings) {
         var more by remember { mutableStateOf(false) }
         Panel(if(more) "翻页与文档" else "主题与排版",{
