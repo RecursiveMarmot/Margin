@@ -68,19 +68,6 @@ fun parseRank(raw:String,candidates:List<Hit>):List<String> {
     }.distinct()
 }
 
-fun isIsbn(raw:String):Boolean {
-    val s=raw.replace("-","").replace(" ","").uppercase()
-    return when {
-        s.matches(Regex("[0-9]{9}[0-9X]")) -> s.indices.sumOf { i ->
-            (10-i)*(if(s[i]=='X') 10 else s[i].digitToInt())
-        } % 11 == 0
-        s.matches(Regex("97[89][0-9]{10}")) -> s.indices.sumOf { i ->
-            s[i].digitToInt()*(if(i%2==0) 1 else 3)
-        } % 10 == 0
-        else -> false
-    }
-}
-
 private data class SourceQuery(val id:Int,val term:String)
 class Explorer(private val scope:CoroutineScope,private val chat:suspend (String,Int)->String,
     private val search:suspend (String,Int,Int)->List<Hit> = ::searchProvider) {
@@ -128,7 +115,7 @@ class Explorer(private val scope:CoroutineScope,private val chat:suspend (String
             hits=listOf(Hit(url.pathSegments.last().ifBlank { "网络文档" },"文件直链",q,"下载"))
             return
         }
-        if(!smart || isIsbn(q)) { start(null);return }
+        if(!smart) { start(null);return }
         busy=true
         status="正在识别书名与作者…"
         job=scope.launch {
@@ -149,27 +136,17 @@ class Explorer(private val scope:CoroutineScope,private val chat:suspend (String
     }
     fun start(approved:Plan?,fallback:Boolean=false) {
         busy=false; draft=null;plan=approved
-        val raw=query.trim().removeSurrounding("《","》").let { if(isIsbn(it)) canonical(it) else it }
+        val raw=query.trim().removeSurrounding("《","》")
         terms=listOfNotNull(raw,approved?.title,approved?.alias, catalogQuery(raw).takeIf { it!=raw },translatedTitle(raw).takeIf { it!=raw }).map { it.trim() }
             .filter { it.isNotBlank() && "://" !in it }.distinctBy(::canonical)
         val work=knownWork(raw)
         if(work!=null) terms=(terms+work.titles).distinctBy(::canonical)
-        val ids=if(category==0 && isIsbn(raw)) listOf(0,4) else if(category!=0 || approved==null) providerIds(category) else when(approved.kind) {
-            "paper" -> listOf(2,4,7,8)
-            "report" -> listOf(3,2,7,8)
-            "literature" -> listOf(6,1,0,7,8,9,10)
-            else -> listOf(5,6,0,1,4,7,8,9,10)
-        }
+        val ids=if(category==0 && approved?.kind in listOf("paper","report")) listOf(2) else providerIds(category)
         val names=listOfNotNull(approved?.title,approved?.alias).filter { it.isNotBlank() }
         val preferred=names.firstOrNull { name->name.any { it in 'a'..'z'||it in 'A'..'Z' } }
             ?: work?.titles?.getOrNull(1) ?: approved?.title ?: raw
         val tasks=ids.map { id ->
-            SourceQuery(id,when(id) {
-                0,1,2,3,4,8,10 -> preferred
-                9 -> names.firstOrNull { name -> name.any {it in '一'..'龥'} } ?: work?.titles?.first() ?: raw
-                5 -> work?.titles?.first() ?: approved?.title ?: raw
-                else -> approved?.title ?: raw
-            })
+            SourceQuery(id,if(id==0) approved?.title ?: raw else preferred)
         }.toMutableList()
         if(approved!=null) {
             val alternates=listOf(raw,approved.title,approved.alias).filter(String::isNotBlank).distinct()
@@ -202,7 +179,7 @@ class Explorer(private val scope:CoroutineScope,private val chat:suspend (String
                             hits=rankHits(hits+fresh,terms,plan,boost)
                             errors.remove(task)
                             if(errors.none { it.id==task.id }) failures=failures-task.id
-                            if(task.id !in 5..6 && rows.isNotEmpty() && (page==0 || fresh.isNotEmpty()))
+                            if(rows.isNotEmpty() && (page==0 || fresh.isNotEmpty()))
                                 next[task]=page+1 else next.remove(task)
                         } catch(e:CancellationException) { throw e }
                         catch(e:Exception) {

@@ -160,10 +160,22 @@ internal fun NovelSearch(vm:LibraryModel,back:()->Unit) {
 }
 
 @Composable
-private fun TxtSelection(vm:LibraryModel,novel:TxtNovel,back:()->Unit) {
+internal fun TxtSelection(vm:LibraryModel,novel:TxtNovel,back:()->Unit) {
     val rows=novel.rows
     val t=vm.transfers
-    val same=t.active==novel
+    val same=t.active?.hit?.url==novel.hit.url
+    var preview by rememberSaveable {mutableIntStateOf(-1)}
+    val saved by produceState(false,t.revision>0,novel.hit.url){
+        value=withContext(Dispatchers.IO){catalogFile(t.folder,novel).exists()}
+    }
+    var pinned by remember {mutableStateOf(false)}
+    val scope=rememberCoroutineScope()
+    var error by remember {mutableStateOf(false)}
+    val chapterList=rememberLazyListState()
+    if(preview in rows.indices){
+        ChapterPreview(novel,t,preview,{preview=it}){preview=-1}
+        return
+    }
     var first by remember {mutableStateOf(if(same) (t.range.first+1).toString() else "1")}
     var last by remember {mutableStateOf(if(same) (t.range.last+1).toString() else rows.size.toString())}
     val a=first.toIntOrNull() ?: 0
@@ -181,7 +193,13 @@ private fun TxtSelection(vm:LibraryModel,novel:TxtNovel,back:()->Unit) {
     Column(Modifier.padding(horizontal=16.dp)){
         Text("目录 "+rows.size+" 项 · 按列表序号下载",color=colors.primary)
         if(dynamicBook(novel.hit.url)) Text(remember(rows){serialNotice(rows)},fontSize=13.sp)
-        Text("首末章已抽检。选区下载完成后合并为 TXT 加入书架，长篇自动分卷。",fontSize=13.sp,color=colors.onSurfaceVariant)
+        TextButton(enabled=!saved && !pinned && !(same && t.running),onClick={
+            scope.launch {
+                error=runCatching {withContext(Dispatchers.IO){saveCatalog(t.folder,novel)}}.isFailure
+                pinned=!error
+            }
+        }){Text(if(error)"保存失败，重试" else if(saved || pinned || same && t.running)"已加入书架" else "＋ 加入书架")}
+
         Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
             OutlinedTextField(first,{first=it.filter(Char::isDigit).take(6)},Modifier.weight(1f),singleLine=true,label={Text("起始序号")})
             OutlinedTextField(last,{last=it.filter(Char::isDigit).take(6)},Modifier.weight(1f),singleLine=true,label={Text("结束序号")})
@@ -197,11 +215,11 @@ private fun TxtSelection(vm:LibraryModel,novel:TxtNovel,back:()->Unit) {
             if(t.running) LinearProgressIndicator(Modifier.fillMaxWidth())
         }
         if(t.running) TextButton(t::stop){Text(if(same) "暂停" else "暂停其他下载")}
-        else Button({t.start(novel,a-1..b-1)},Modifier.fillMaxWidth(),enabled=valid){
+        else Button({t.launchDownload(novel,a-1..b-1)},Modifier.fillMaxWidth(),enabled=valid){
             Text(if(!valid)"请检查范围" else if(same && t.range==(a-1..b-1) && t.completed.isEmpty()) "继续下载并补缺" else "下载 TXT 并导入 · "+(b-a+1)+" 章")
         }
     }
-    LazyColumn(Modifier.fillMaxWidth(),contentPadding=PaddingValues(16.dp)) {
+    LazyColumn(Modifier.fillMaxWidth(),state=chapterList,contentPadding=PaddingValues(16.dp)) {
         if(same) items(t.completed){book->
             Text(book.title)
             Row {
@@ -209,10 +227,16 @@ private fun TxtSelection(vm:LibraryModel,novel:TxtNovel,back:()->Unit) {
                 TextButton({picking=book.id;picker.launch(book.fileName)}){Text("另存 TXT 到手机")}
             }
         }
-        item {Text("点选单章可单独下载",fontSize=13.sp)}
+        item {Text("点击章名试读 · 下载后可离线打开",fontSize=13.sp)}
         itemsIndexed(rows){i,ch->
-            Text((i+1).toString()+"   "+ch.title,Modifier.fillMaxWidth().clickable {first=(i+1).toString();last=first}.padding(vertical=14.dp),
-                color=if(valid && i+1 in a..b) colors.primary else colors.onSurface)
+            val local by produceState(false,t.revision,i){
+                value=withContext(Dispatchers.IO){t.part(novel,i).isFile}
+            }
+            Row(verticalAlignment=Alignment.CenterVertically){
+                Text("${i+1}   ${ch.title}",Modifier.weight(1f).clickable {preview=i}.padding(vertical=15.dp))
+                if(local) TextButton({preview=i}){Text("已下载")}
+                else TextButton({t.launchDownload(novel,i..i,false)},enabled=!t.running){Text("下载")}
+            }
             HorizontalDivider(color=colors.outlineVariant)
         }
     }

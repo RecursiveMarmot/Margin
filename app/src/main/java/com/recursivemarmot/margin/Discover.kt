@@ -1,6 +1,5 @@
 package com.recursivemarmot.margin
 
-import android.content.Intent
 import android.net.Uri
 import kotlinx.coroutines.launch
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -25,7 +24,11 @@ import androidx.datastore.preferences.core.intPreferencesKey
 @Composable
 fun Discover(vm:LibraryModel) {
     val x=vm.explorer
-    val ctx=LocalContext.current
+    var site by rememberSaveable {mutableStateOf("")}
+    if(site.isNotBlank()){
+        ZLibrary(vm,site){site=""}
+        return
+    }
     val keyboard=LocalSoftwareKeyboardController.current
     val prefs by vm.options.collectAsState()
     val free=prefs[intPreferencesKey("freeOnly")]==1
@@ -36,7 +39,6 @@ fun Discover(vm:LibraryModel) {
     var filters by remember { mutableStateOf(false) }
     var details by remember { mutableStateOf<List<Hit>?>(null) }
     var download by remember { mutableStateOf<Hit?>(null) }
-    var shelf by rememberSaveable { mutableIntStateOf(0) }
     val query=x.query
     val direct="://" in query
     val formats=listOf("全部格式","PDF","EPUB")
@@ -47,25 +49,14 @@ fun Discover(vm:LibraryModel) {
         val direct="://" in query
         if(!direct) vm.searchHistory(query)
         keyboard?.hide()
-        if(x.smart && !direct && !isIsbn(query) && query.isNotBlank()) consent=true else x.prepare()
-    }
-    fun open(link:String) {
-        runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(link))) }
-            .onFailure { vm.messages.tryEmit("没有可用的浏览器") }
+        if(!direct && x.category==1){
+            site=zSearch(query.trim())
+            return
+        }
+        if(x.smart && !direct && query.isNotBlank()) consent=true else x.prepare()
     }
     val home=query.isBlank() && x.category==0
-    val base=when {
-        home -> when(shelf) {
-            1 -> chinese("")
-            2 -> literature("").filter { matchesLanguage(it,1) }
-            3 -> literature("").filter { matchesLanguage(it,2) }
-            else -> literature("")+chinese("")
-        }
-        query.isNotBlank() -> x.hits
-        x.category==7 -> literature("")
-        x.category==6 -> chinese("")
-        else -> emptyList()
-    }
+    val base=if(query.isNotBlank()) x.hits else if(x.category in listOf(0,2)) literature("") else emptyList()
     val visible=if(direct) base else filtered(base,free).filter {
         (format==0 || it.format==formats[format]) && matchesLanguage(it,language)
     }
@@ -73,7 +64,7 @@ fun Discover(vm:LibraryModel) {
     val local=if(x.terms.isEmpty()) emptyList() else books.filter { book ->
         x.terms.any { canonical(it).isNotBlank() && canonical(it) in canonical(book.title) }
     }
-    val order=listOf(0,7,6,1,2,3,4,5,8,9,10,11)
+    val order=(0..providers.size).toList()
     fun source(id:Int)=if(id==0) "全部书源" else providers[id-1]
     val focus=LocalFocusManager.current
     var novels by rememberSaveable { mutableStateOf(false) }
@@ -82,13 +73,13 @@ fun Discover(vm:LibraryModel) {
         return
     }
     heading("搜索") {
-        if(query.isBlank() && !x.busy) TextButton({novels=true}) { Text("网文") }
+        if(!x.busy && query.isBlank()) TextButton({site=zHome}){Text("Z-Library")}
+        if(!x.busy) TextButton({novels=true}) { Text("网文") }
         if(x.busy) TextButton(x::stop) { Text("停止") }
         else if(query.isNotBlank()) TextButton({ x.clear(); x.query=""; x.category=0; focus.clearFocus() }) { Text("取消") }
-        if(!direct && !x.busy) IsbnReader(vm) { x.clear(); x.query=it; x.category=0; submit() }
         if(!direct) action(Icons.Outlined.Tune,"筛选书源、语言与格式") { filters=true }
     }
-    field(query,if(x.smart) "描述书名、作者或想读的主题" else "书名、作者、ISBN 或文件链接",
+    field(query,if(x.smart) "描述书名、作者或想读的主题" else "书名、作者 或文件链接",
         {x.clear(); x.query=it.take(2048)},::submit)
     Row(Modifier.fillMaxWidth().padding(start=18.dp,end=12.dp,top=8.dp),
         horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically) {
@@ -144,11 +135,16 @@ fun Discover(vm:LibraryModel) {
             Modifier.padding(horizontal=20.dp,vertical=8.dp),fontSize=13.sp,color=colors.onSurfaceVariant)
     }
     if(x.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-    key(x.terms,x.category,language,format,free,shelf) {
+    key(x.terms,x.category,language,format,free) {
         LazyColumn(contentPadding=PaddingValues(horizontal=20.dp,vertical=8.dp)) {
             if(query.isNotBlank() && x.status.isEmpty() && !x.busy && x.draft==null) {
                 items(suggestions(query,history,books.map {it.title})) { q ->
                     Entry(Icons.Outlined.Search,q) { x.clear(); x.query=q; submit() }
+                }
+            }
+            if(!direct && query.isNotBlank() && x.category in 0..1 && !free && format==0) item {
+                TextButton({site=zSearch(query.trim())}){
+                    Text(if(0 in x.failed)"打开 Z-Library 登录或验证" else "在 Z-Library 内搜索")
                 }
             }
             if(home) item {
@@ -171,8 +167,7 @@ fun Discover(vm:LibraryModel) {
                     Text("探索书目",Modifier.weight(1f),fontWeight=FontWeight.Bold,fontSize=22.sp)
                     TextButton({filters=true}) { Text("${providers.size} 个书源 ›") }
                 }
-                Segment(listOf("精选","财经","国学","外文"),shelf) {shelf=it}
-                if(shelf==0 && !free && format+language==0 && !x.smart && history.isEmpty()) {
+                if(!free && format+language==0 && !x.smart && history.isEmpty()) {
                     Text("常用搜索",Modifier.padding(top=16.dp),fontWeight=FontWeight.SemiBold)
                     Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                         listOf("证券分析","聪明的投资者","穷查理宝典","Pride and Prejudice","红楼梦").forEach { q ->
@@ -202,11 +197,6 @@ fun Discover(vm:LibraryModel) {
             if(x.failed.isNotEmpty()) item {
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     x.failed.forEach { id -> TextButton({ x.load(id,true) },enabled=!x.busy) { Text(providers[id]+" · "+x.failures[id].orEmpty()+" 重试") } }
-                }
-            }
-            if (!direct && !free && query.isNotBlank() && x.category in listOf(0,6,7)) item {
-                Row(Modifier.horizontalScroll(rememberScrollState())) {
-                    domesticLinks(query.trim()).forEach { (name,url) -> TextButton({open(url)}) { Text("$name ↗") } }
                 }
             }
             if(x.more.isNotEmpty()) item {
@@ -260,13 +250,13 @@ fun Discover(vm:LibraryModel) {
                     }) { Text("搜索作者 · "+h.author) }
                     var check by remember(h.url) { mutableStateOf("") }
                     val scope=rememberCoroutineScope()
-                    TextButton({
+                    if(!isZLink(h.url)) TextButton({
                         check="核验中…"
                         scope.launch { check=try { verifyResource(h) } catch (_:IllegalArgumentException) { "仅支持 HTTPS 链接" } }
                     },enabled=check!="核验中…") { Text(check.ifEmpty { "验证链接" }) }
                     Text(Uri.parse(h.url).host.orEmpty(),color=colors.onSurfaceVariant,fontSize=13.sp)
-                    TextButton({if(h.format==null) open(h.url) else {details=null;download=h}}) {
-                        Text(when(h.format){ null->"查看来源 ↗"; "下载"->"下载文件";else->"下载 "+h.format })
+                    TextButton({if(h.format==null) {details=null;site=h.url} else {details=null;download=h}}) {
+                        Text(when(h.format){ null->"在应用内打开"; "下载"->"下载文件";else->"下载 "+h.format })
                     }
                 }
         }

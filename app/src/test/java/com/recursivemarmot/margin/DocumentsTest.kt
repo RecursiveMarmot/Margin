@@ -14,18 +14,8 @@ class DocumentsTest {
         listOf("http://example.org","https://user@example.org","https://example.org?token=x")
             .forEach { assertTrue(runCatching { endpoint(it) }.isFailure) }
     }
-    @Test fun archiveAccess() {
-        val root=JSONObject("""{"metadata":{"identifier":"abc","licenseurl":"https://creativecommons.org/publicdomain/mark/1.0/"},"files":[{"name":"a b.pdf","size":"200"},{"name":"x.epub","size":200,"private":"true"}]}""")
-        assertEquals("https://archive.org/download/abc/a%20b.pdf",archiveFiles("abc",root).single().url)
-        root.getJSONObject("metadata").put("access-restricted-item","true")
-        assertTrue(archiveFiles("abc",root).isEmpty())
-    }
-    @Test fun commonsPdfOnly() {
-        val page=JSONObject("""{"query":{"pages":{"1":{"title":"File:样本.pdf","imageinfo":[{"url":"https://upload.wikimedia.org/a.pdf?utm_source=x","size":300,"mime":"application/pdf"}]},"2":{"imageinfo":[{"url":"https://upload.wikimedia.org/a.djvu","size":100,"mime":"image/vnd.djvu"}]}}}}""")
-        assertEquals("https://upload.wikimedia.org/a.pdf",parseCommons(page).single().url)
-        assertTrue(providerIds(7).containsAll(listOf(1,7,8)))
-        assertTrue(providerIds(6).containsAll(listOf(7,8)))
-    }
+
+
     @Test fun literaryAliases() {
         assertEquals(24,literature("").size)
         assertEquals(literature("红楼梦"),literature("紅樓夢"))
@@ -33,22 +23,8 @@ class DocumentsTest {
         assertEquals(3,literature("狄更斯").size)
         assertEquals("Pride and Prejudice",translatedTitle("傲慢与偏见"))
     }
-    @Test fun chineseDownloads() {
-        val hits = chinese("《证券分析》")
-        assertTrue(hits.any { it.title.startsWith("证券分析") && it.format == null })
-        assertTrue(filtered(hits,true).all { it.info.startsWith("相关资料") })
-        assertEquals(8,filtered(chinese(""),true).size)
-        assertTrue(chinese("财报").isNotEmpty())
-        assertTrue(chinese("未知书名").isEmpty())
-    }
-    @Test fun aggregateFreeOnly() {
-        val reports=parseExtra(JSONObject("""{"documents":{"a":{"display_title":"Finance","pdfurl":"http://documents.worldbank.org/test.pdf"},"b":{"display_title":"bad","pdfurl":"https://other.org/bad.pdf"}}}"""),3)
-        val books=parseExtra(JSONObject("""{"message":{"items":[{"title":["Book"],"URL":"https://doi.org/10.1/example"}]}}"""),4)
-        val hits=aggregate(mapOf(3 to reports+reports,4 to books))
-        assertEquals(2,hits.size)
-        assertEquals("PDF",hits.first().format)
-        assertEquals("https://documents.worldbank.org/test.pdf",filtered(hits,true).single().url)
-    }
+
+
     @get:Rule val dir = TemporaryFolder()
 
     private fun archive(vararg entries: Pair<String,String>): File = dir.newFile().apply {
@@ -149,7 +125,7 @@ class DocumentsTest {
            {"title":"A","copyright":true,"formats":{"application/epub+zip":"https://example.org/a"}},
            {"title":"B","copyright":false,"formats":{"application/epub+zip":"https://example.org/b"}},
            {"title":"C","copyright":false,"formats":{"application/epub+zip":"http://example.org/c"}}]}""")
-        assertEquals("B",parseHits(json,true).single().title)
+        assertEquals("B",parseHits(json).single().title)
     }
 
     @Test fun paperIdBecomesPdfLink() {
@@ -161,17 +137,6 @@ class DocumentsTest {
         assertEquals("https://arxiv.org/pdf/2511.00100v2",hit.url)
     }
 
-    @Test fun catalogOnlyLinksToWork() {
-        assertEquals("Security Analysis Benjamin Graham",catalogQuery("《证券分析》"))
-        val results = JSONObject("""{"docs":[{"key":"/works/OL273188W","title":"Security Analysis"}]}""")
-        val hit = parseHits(results,false).single()
-        assertEquals("https://openlibrary.org/works/OL273188W",hit.url)
-        assertNull(hit.format)
-    }
-    @Test fun onlineBooksAreNotDownloads() {
-        val rows=wikiRows(org.json.JSONObject("""{"query":{"search":[{"pageid":23,"title":"紅樓夢"}]}}"""),true)
-        assertEquals("https://zh.wikisource.org/?curid=23",rows.single().url)
-        assertTrue(filtered(rows,true).isEmpty())
-        assertEquals(11,providerIds(0).size)
-    }
+
+
 }

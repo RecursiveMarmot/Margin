@@ -251,6 +251,15 @@ fun Shelf(vm: LibraryModel, books: List<Book>, pick: () -> Unit) {
     BackHandler(filter || favorites) {
         if(filter) { filter=false; query="" } else favorites=false
     }
+    var serial by remember {mutableStateOf<TxtNovel?>(null)}
+    serial?.let {
+        BackHandler {serial=null}
+        TxtSelection(vm,it){serial=null}
+        return
+    }
+    val catalogs by produceState(emptyList<TxtNovel>(),serial==null,vm.transfers.running){
+        value=withContext(Dispatchers.IO){readCatalogs(vm.transfers.folder)}
+    }
     heading("书架") {
         action(Icons.Outlined.Search,"搜索书架") { filter=!filter; query="" }
         action(Icons.Outlined.MoreHoriz,"书架布局与排序") { arrange=true }
@@ -270,6 +279,12 @@ fun Shelf(vm: LibraryModel, books: List<Book>, pick: () -> Unit) {
     LazyVerticalGrid(if(list) GridCells.Fixed(1) else GridCells.Adaptive(96.dp),
         contentPadding=PaddingValues(horizontal=18.dp,vertical=12.dp),
         horizontalArrangement=Arrangement.spacedBy(16.dp),verticalArrangement=Arrangement.spacedBy(14.dp)) {
+        for(n in catalogs) if(!favorites && n.hit.title.contains(query,true)) item(span={GridItemSpan(maxLineSpan)}){
+            TextButton({serial=n},Modifier.fillMaxWidth()){
+                Text(n.hit.title,Modifier.weight(1f))
+                Text(if(vm.transfers.running && vm.transfers.active?.hit?.url==n.hit.url)"下载中" else "网文 · ${n.rows.size} 章  ›")
+            }
+        }
         if (recent!=null) item(span={ GridItemSpan(maxLineSpan) }) {
             Surface(onClick={ vm.open(recent) },color=colors.surface,shape=RoundedCornerShape(22.dp)) {
                 Row(Modifier.padding(17.dp),verticalAlignment=Alignment.CenterVertically,
@@ -295,7 +310,7 @@ fun Shelf(vm: LibraryModel, books: List<Book>, pick: () -> Unit) {
                 TextButton({ favorites=!favorites }) { Text(if(favorites) "显示全部" else "只看收藏") }
             }
         }
-        if(visible.isEmpty()) item(span={ GridItemSpan(maxLineSpan) }) {
+        if(visible.isEmpty() && (favorites || catalogs.none {it.hit.title.contains(query,true)})) item(span={ GridItemSpan(maxLineSpan) }) {
             Column(Modifier.fillMaxWidth().padding(vertical=52.dp),horizontalAlignment=Alignment.CenterHorizontally) {
                 Icon(Icons.Outlined.LibraryBooks,null,Modifier.size(48.dp),tint=colors.primary)
                 Text(when { books.isEmpty()->"把第一本书放进 Margin"; favorites->"没有符合条件的收藏"; else->"没有找到这本书" },

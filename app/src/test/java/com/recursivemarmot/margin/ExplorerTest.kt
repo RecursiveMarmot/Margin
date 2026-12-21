@@ -16,11 +16,7 @@ class ExplorerTest {
         assertTrue(runCatching { parseRank("""{"ids":[99]}""",listOf(book)) }.isFailure)
         assertTrue(runCatching { parsePlan("""{"title":"https://fake.com","kind":"book"}""") }.isFailure)
     }
-    @Test fun isbnChecks() {
-        assertTrue(isIsbn("978-0-06-055566-5"))
-        assertTrue(isIsbn("0-306-40615-2"))
-        assertFalse(isIsbn("9780060555666"))
-    }
+
 
     private suspend fun CoroutineScope.settle() {
         repeat(4) {

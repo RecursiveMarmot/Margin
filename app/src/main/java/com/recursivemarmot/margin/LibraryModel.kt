@@ -144,6 +144,33 @@ class LibraryModel(private val app: Application) : AndroidViewModel(app) {
             catch(_:Exception){messages.emit("另存失败，请检查保存位置")}
         }
     }
+    internal fun downloadZ(url:String,agent:String,disposition:String?,mime:String?) = transfer(listOf(suspend {
+        val cookies=android.webkit.CookieManager.getInstance()
+        val session=client.newBuilder().followRedirects(false).retryOnConnectionFailure(false).build()
+        var target=url
+        var book:Pair<Book,Boolean>?=null
+        for(step in 0..5){
+            require(isZLink(target)){"下载地址不在支持的站点内"}
+            val req=okhttp3.Request.Builder().url(target).header("User-Agent",agent)
+            cookies.getCookie(target)?.let {req.header("Cookie",it)}
+            session.newCall(req.build()).execute().use {r->
+                r.headers("Set-Cookie").forEach {cookies.setCookie(target,it)}
+                if(r.isRedirect){
+                    target=r.request.url.resolve(r.header("Location").orEmpty())?.toString() ?: error("下载地址无效")
+                }else{
+                    require(r.code==200){"下载失败 HTTP "+r.code+"，请检查登录状态或额度"}
+                    val type=r.header("Content-Type") ?: mime
+                    val name=android.webkit.URLUtil.guessFileName(target,r.header("Content-Disposition") ?: disposition,type)
+                    val source=r.body!!.source()
+                    require(source.request(1) && isBookResponse(type,source.peek().readByteArray(minOf(source.buffer.size,512L)))){"返回的不是书籍，请检查登录、验证或下载额度"}
+                    book=importOne(name,source.inputStream())
+                }
+            }
+            if(book!=null) break
+        }
+        book ?: error("下载重定向次数过多")
+    }))
+
     fun download(hit: Hit) = transfer(listOf(suspend {
         fetch(hit.url).use {
             val name = when (hit.format) {

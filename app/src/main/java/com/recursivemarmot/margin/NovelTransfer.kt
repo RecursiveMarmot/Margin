@@ -36,7 +36,26 @@ internal class NovelTransfer(
     private val context:Context,private val scope:CoroutineScope,
     private val add:suspend (String,InputStream)->Book
 ) {
-    private val folder=File(context.cacheDir,"novel-txt-v2")
+    val folder=File(context.filesDir,"chapters")
+    var revision by mutableIntStateOf(0)
+    fun part(n:TxtNovel,i:Int)=File(folder,chapterKey(n,n.rows[i]))
+    fun launchDownload(n:TxtNovel,r:IntRange,merge:Boolean=true){
+        if(running) return
+        running=true
+        active=n
+        range=r
+        info="正在保存目录"
+        job=scope.launch {
+            try {
+                context.startForegroundService(android.content.Intent(context,ChapterService::class.java))
+                withContext(Dispatchers.IO){saveCatalog(folder,n)}
+                revision++
+                downloadRange(n,r,merge)
+            } catch(e:CancellationException){info="已暂停";throw e}
+            catch(_:Exception){info="启动失败，请检查空间或后台权限"}
+            finally {running=false;context.stopService(android.content.Intent(context,ChapterService::class.java))}
+        }
+    }
     private var job:Job?=null
     var running by mutableStateOf(false)
         private set
@@ -52,26 +71,18 @@ internal class NovelTransfer(
         private set
 
     fun stop(){job?.cancel()}
-    fun start(n:TxtNovel,selection:IntRange) {
-        if(running || selection.isEmpty() || selection.first<0 || selection.last>=n.rows.size) return
-        range=selection
-        running=true
-        active=n
+    private suspend fun downloadRange(n:TxtNovel,selection:IntRange,merge:Boolean) {
         failures=emptyList()
         completed=emptyList()
-        info="准备下载"
-        job=scope.launch {
-            try {
-                withContext(Dispatchers.IO){download(n,selection)}
-                info=if(failures.isEmpty()) "已导入书架 · "+completed.size+" 个 TXT 文件"
-                    else "有 "+failures.size+" 章未成功，已保留其余章节。可补下载后再合并。"
-            } catch(e:CancellationException){info="已暂停，继续时会跳过已下载章节";throw e}
-            catch(_:Exception){info="保存中断，检查可用空间或网络后继续"}
-            finally {running=false}
+        withContext(Dispatchers.IO){download(n,selection,merge)}
+        info=when {
+            failures.isNotEmpty()->"下载未完成，已保留成功章节"
+            !merge->"已下载，可离线阅读"
+            else->"已导入书架 · "+completed.size+" 个 TXT 文件"
         }
     }
 
-    private suspend fun download(n:TxtNovel,selection:IntRange) {
+    private suspend fun download(n:TxtNovel,selection:IntRange,merge:Boolean) {
         folder.mkdirs()
         val parts=mutableListOf<Pair<Int,File>>()
         var consecutive=0
@@ -98,12 +109,13 @@ internal class NovelTransfer(
                 try {
                     tmp.writeBytes(txtPart(ch,text))
                     check(tmp.renameTo(file))
+                    revision++
                 } finally {tmp.delete()}
             }
             consecutive=0
             parts+=i to file
         }
-        if(failures.isNotEmpty()) return
+        if(!merge || failures.isNotEmpty()) return
         var index=0
         while(index<parts.size) {
             currentCoroutineContext().ensureActive()
@@ -128,6 +140,6 @@ internal class NovelTransfer(
                 completed=completed+book
             } finally {tmp.delete()}
         }
-        parts.forEach {it.second.delete()}
+
     }
 }

@@ -47,18 +47,15 @@ fun lookup(query: String, category: Int, page:Int=0): List<Hit> {
             parsePapers(source.inputStream())
         }
     }
-    val free = category == 1
-    val url = if (free) "https://gutendex.com/books/".toHttpUrl().newBuilder()
+    require(category==1)
+    val url = "https://gutendex.com/books/".toHttpUrl().newBuilder()
         .addQueryParameter("search", query).addQueryParameter("page",(page+1).toString())
-    else "https://openlibrary.org/search.json".toHttpUrl().newBuilder()
-        .addQueryParameter("q", if(isIsbn(query)) "isbn:"+canonical(query) else catalogQuery(query)).addQueryParameter("limit", "16")
-        .addQueryParameter("offset",(page*16).toString()).addQueryParameter("fields","key,title,author_name,first_publish_year,ebook_access,edition_count")
     val json = fetch(url.build().toString()).use { response ->
         val source = response.body!!.source()
         require(!source.request(2_000_000)) { "结果过大，请缩小搜索范围" }
         JSONObject(source.readUtf8())
     }
-    return parseHits(json, free)
+    return parseHits(json)
 }
 
 fun parsePapers(stream: InputStream): List<Hit> {
@@ -94,12 +91,12 @@ fun parsePapers(stream: InputStream): List<Hit> {
     return papers
 }
 
-fun parseHits(json: JSONObject, free: Boolean): List<Hit> = buildList {
-    val list = json.getJSONArray(if (free) "results" else "docs")
+fun parseHits(json: JSONObject): List<Hit> = buildList {
+    val list = json.getJSONArray("results")
     for (index in 0 until list.length()) {
         val item = list.getJSONObject(index)
         val title = item.getString("title")
-        if (free) {
+        run {
             val formats = item.getJSONObject("formats")
             val link = formats.optString("application/epub+zip")
             if (link.startsWith("https://") && !item.optBoolean("copyright", true)) {
@@ -111,22 +108,6 @@ fun parseHits(json: JSONObject, free: Boolean): List<Hit> = buildList {
                 }
                 add(Hit(title, "$language$author · Gutenberg", link, "EPUB",author=author))
             }
-        } else {
-            val author = item.optJSONArray("author_name")?.optString(0).orEmpty()
-            val key = item.optString("key")
-            val year=item.optString("first_publish_year").takeIf { it.toIntOrNull()!=null }.orEmpty()
-            val editions=item.optInt("edition_count")
-            val label=when(item.optString("ebook_access")) {
-                "public" -> "在线阅读"
-                "borrowable" -> "可借阅"
-                "printdisabled" -> "受限借阅"
-                else -> "书目信息"
-            }
-            if (key.startsWith("/works/")) add(Hit(title,
-                listOf(author,year.takeIf { it.isNotEmpty() }?.let {"首版 $it"},
-                    if(editions>1) "$editions 个版本" else null,"Open Library").filterNotNull()
-                    .filter(String::isNotBlank).joinToString(" · "),"https://openlibrary.org$key",
-                author=author,year=year,availability=label))
         }
     }
 }
