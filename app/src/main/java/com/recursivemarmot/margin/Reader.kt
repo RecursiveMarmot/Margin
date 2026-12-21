@@ -3,6 +3,9 @@ package com.recursivemarmot.margin
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.*
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -110,7 +113,7 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
     var selectedPage by remember { mutableIntStateOf(book.page) }
     var selected by remember { mutableStateOf("") }
     var settings by rememberSaveable { mutableStateOf(false) }
-    var menu by rememberSaveable { mutableIntStateOf(MENU_TOC) }
+    var menu by rememberSaveable { mutableIntStateOf(MENU_NONE) }
     var details by remember { mutableStateOf(false) }
     var autoTurn by remember { mutableStateOf(false) }
     val sessionSeconds by produceState(0,book.id) {
@@ -120,7 +123,7 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
         if(uri!=null) vm.export(uri)
     }
     var zoom by remember { mutableStateOf(false) }
-    var show by rememberSaveable { mutableStateOf(!isPdf || converting) }
+    var show by rememberSaveable { mutableStateOf(converting) }
     val tapMode = options[intPreferencesKey("tapMode")] ?: 0
     var resetSelection by remember { mutableIntStateOf(0) }
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
@@ -171,6 +174,7 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
         selection = emptyList()
         selected = ""
         zoom = false
+        menu = MENU_NONE
         show = true
         vm.set("reflow:"+book.id, if (toReading) 1 else 0)
     }
@@ -326,7 +330,10 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                 when {
                     select || selected.isNotEmpty() -> clearSelection()
                     show -> show = false
-                    direction == 0 || tapMode == 2 || scroll -> show = !show
+                    direction == 0 || tapMode == 2 || scroll -> {
+                        if(show) show = false
+                        else { menu = MENU_NONE; show = true }
+                    }
                     else -> {
                         if(!epub) show = false
                         turn(if (tapMode == 1) -direction else direction)
@@ -367,6 +374,7 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                         if (i == page) {
                             selection = chosen
                             select = chosen.isNotEmpty()
+                            if(select) menu = MENU_NONE
                             show = true
                         }
                     }) {
@@ -413,6 +421,7 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                                     val pos=flow?.position(base+it.selection.min)
                                     quoteStart = pos?.offset ?: (base+it.selection.min)
                                     selected = it.text.substring(it.selection.min, it.selection.max)
+                                    menu = MENU_NONE
                                     show = true
                                     selectedPage=pos?.section ?: i
                                     if (i != page && !scroll) jump(i)
@@ -574,14 +583,16 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
             val themeMode = options[intPreferencesKey("theme")] ?: 0
             @Composable fun menuOverlay() {
                 CompositionLocalProvider(LocalReaderBackground provides bg,LocalReaderCollapse provides { show=false }) {
-                Column(Modifier.fillMaxWidth()) {
+                Column(Modifier.fillMaxWidth().animateContentSize(tween(240,easing=FastOutSlowInEasing))) {
                     if (converting) Row(Modifier.fillMaxWidth().background(bg)
                         .padding(horizontal=16.dp,vertical=6.dp),verticalAlignment=Alignment.CenterVertically) {
                         Text(progress,Modifier.weight(1f),fontSize=13.sp)
                         TextButton({ converting=false; progress="已停止 · 已识别内容保留" }) { Text("停止转换") }
                     }
-                    if (quote.isNotEmpty()) selectionBar() else {
-                        when(menu) {
+                    AnimatedVisibility(visible=menu!=MENU_NONE,
+                        enter=fadeIn(tween(180)),exit=fadeOut(tween(140))) {
+                    Crossfade(targetState=menu,animationSpec=tween(190),label="readingPanel") { current ->
+                        when(current) {
                             MENU_TOC -> DirectoryPanel(indexRows,page,book.total,notes,indexing,indexReady,
                                 { indexing=true },
                                 { target -> jump(target); show=false },
@@ -597,7 +608,7 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                                 { show=false; editor=Note(book=book.id,title=book.title,page=page,quote="",thought="",bookmark=false) },
                                 { show=false; assistant=true },
                                 { noteExport.launch("Margin-笔记.md") },
-                                rich,formatted,{ rich=true; show=true },mark!=null,
+                                rich,formatted,{ rich=true; menu=MENU_NONE; show=true },mark!=null,
                                 {
                                     if(mark==null) vm.save(Note(book=book.id,title=book.title,page=page,
                                         quote="",thought="",bookmark=true)) else vm.delete(mark)
@@ -614,7 +625,7 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                                 { brightness=it },
                                 { vm.set("dim",if(it) 1 else 0) },
                                 { vm.set("trimPdf",if(it) 1 else 0) })
-                            else -> FormatPanel(!original,size,{ vm.set("size",it) },
+                            MENU_FORMAT -> FormatPanel(!original,size,{ vm.set("size",it) },
                                 margin,{ vm.set("readerMargin",it) },
                                 spacing,{ vm.set("readerLeading",it) },
                                 fontIndex,{ vm.set("readerFont",it) },
@@ -657,13 +668,15 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                                         }
                                     }
                                 })
+                            else -> Unit
                         }
-                        ReadingMenuBar(menu) { picked ->
-                            if(picked==menu) show=false
-                            else {
-                                menu=picked
-                                if(picked==MENU_TOC && !indexReady && isPdf) indexing=true
-                            }
+                    }
+                    }
+                    ReadingMenuBar(menu) { picked ->
+                        if(picked==menu) show=false
+                        else {
+                            menu=picked
+                            if(picked==MENU_TOC && !indexReady && isPdf) indexing=true
                         }
                     }
                 }
@@ -671,17 +684,25 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 body()
-                if(show && !rich) {
-                    if(isPdf && quote.isEmpty()) header()
-                    if(quote.isNotEmpty()) {
-                        if(isPdf) Surface(modifier=Modifier.align(if(touchY>.50f) Alignment.TopCenter else Alignment.BottomCenter)
-                            .padding(horizontal=12.dp,vertical=20.dp).widthIn(max=420.dp),
-                            shape=RoundedCornerShape(20.dp),shadowElevation=9.dp) { selectionBar() }
-                        else Box(Modifier.align(Alignment.BottomCenter)) { selectionBar() }
-                    } else {
-                        Box(Modifier.align(Alignment.BottomCenter)) { menuOverlay() }
-                    }
+                if(show && !rich && isPdf && quote.isEmpty()) header()
+                androidx.compose.animation.AnimatedVisibility(
+                    visible=show && !rich && quote.isNotEmpty(),
+                    modifier=Modifier.align(if(isPdf && touchY>.50f) Alignment.TopCenter else Alignment.BottomCenter),
+                    enter=if(isPdf) fadeIn(tween(160)) else
+                        slideInVertically(tween(200,easing=FastOutSlowInEasing)) { it/2 } + fadeIn(tween(160)),
+                    exit=if(isPdf) fadeOut(tween(120)) else
+                        slideOutVertically(tween(180,easing=FastOutSlowInEasing)) { it/2 } + fadeOut(tween(120))
+                ) {
+                    if(isPdf) Surface(Modifier.padding(horizontal=12.dp,vertical=20.dp).widthIn(max=420.dp),
+                        shape=RoundedCornerShape(20.dp),shadowElevation=9.dp) { selectionBar() }
+                    else selectionBar()
                 }
+                androidx.compose.animation.AnimatedVisibility(
+                    visible=show && !rich && quote.isEmpty(),
+                    modifier=Modifier.align(Alignment.BottomCenter),
+                    enter=slideInVertically(tween(260,easing=FastOutSlowInEasing)) { it } + fadeIn(tween(180)),
+                    exit=slideOutVertically(tween(220,easing=FastOutSlowInEasing)) { it } + fadeOut(tween(140))
+                ) { menuOverlay() }
             }
             if (!isPdf && !show && !rich) bottomStatus()
         }

@@ -1,5 +1,7 @@
 package com.recursivemarmot.margin
 
+import androidx.compose.animation.*
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
@@ -12,6 +14,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
@@ -20,6 +23,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import java.io.File
 
+internal const val MENU_NONE=-1
 internal const val MENU_TOC=0
 internal const val MENU_NOTES=1
 internal const val MENU_PROGRESS=2
@@ -57,11 +61,22 @@ internal fun ReadingMenuBar(active:Int,onSelect:(Int)->Unit) {
         Row(Modifier.fillMaxWidth().height(54.dp),verticalAlignment=Alignment.CenterVertically) {
             icons.forEachIndexed { i,icon ->
                 val selected=i==active
+                val tint by animateColorAsState(if(selected) colors.primary else colors.onSurfaceVariant,
+                    tween(180),label="menuIconTint")
+                val pill by animateColorAsState(if(selected) colors.primary.copy(alpha=.15f) else Color.Transparent,
+                    tween(180),label="menuIconPill")
+                val mark by animateColorAsState(if(selected) colors.primary else Color.Transparent,
+                    tween(180),label="menuIconMark")
+                val scale by animateFloatAsState(if(selected) 1.06f else 1f,tween(180),label="menuIconScale")
                 Column(Modifier.weight(1f).fillMaxHeight().clickable { onSelect(i) },
                     horizontalAlignment=Alignment.CenterHorizontally,
                     verticalArrangement=Arrangement.Center) {
-                    Icon(icon,labels[i],Modifier.size(25.dp),
-                        tint=if(selected) colors.primary else colors.onSurfaceVariant)
+                    Box(Modifier.size(46.dp,27.dp).graphicsLayer { scaleX=scale; scaleY=scale }
+                        .clip(RoundedCornerShape(14.dp)).background(pill),contentAlignment=Alignment.Center) {
+                        Icon(icon,labels[i],Modifier.size(23.dp),tint=tint)
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    Box(Modifier.width(14.dp).height(3.dp).clip(CircleShape).background(mark))
                 }
             }
         }
@@ -121,9 +136,11 @@ internal fun DirectoryPanel(
     MenuSheet {
         Column(Modifier.fillMaxWidth().padding(horizontal=16.dp),verticalArrangement=Arrangement.spacedBy(10.dp)) {
             Segment(listOf("目录","书签","批注"),kind) { kind=it }
-            when(kind) {
-                0 -> DirectoryList(chapters,currentPage,total,notes,busy,ready,onBuild,onOpen,onBookmark,hasBookmark,previous,onRestore)
-                1,2 -> MarkList(notes.filter { if(kind==1) it.bookmark else !it.bookmark },onOpen,onEdit)
+            Crossfade(targetState=kind,animationSpec=tween(180),label="directoryTab") { tab ->
+                when(tab) {
+                    0 -> DirectoryList(chapters,currentPage,total,notes,busy,ready,onBuild,onOpen,onBookmark,hasBookmark,previous,onRestore)
+                    1,2 -> MarkList(notes.filter { if(tab==1) it.bookmark else !it.bookmark },onOpen,onEdit)
+                }
             }
         }
     }
@@ -235,9 +252,6 @@ internal fun NotesPanel(
     rich:Boolean,formatted:Boolean,onToggleRich:()->Unit,hasBookmark:Boolean,onBookmark:()->Unit
 ) {
     var kind by remember { mutableStateOf(0) }
-    val visible=remember(notes,kind) {
-        notes.filter { if(kind==0) !it.bookmark else it.bookmark }.sortedBy { it.page }
-    }
     MenuSheet {
         Column(Modifier.fillMaxWidth().padding(horizontal=16.dp),verticalArrangement=Arrangement.spacedBy(10.dp)) {
             Segment(listOf("笔记","书签"),kind) { kind=it }
@@ -261,29 +275,32 @@ internal fun NotesPanel(
                         if(hasBookmark) "移除书签" else "添加书签",onBookmark,Modifier.weight(1f))
                 }
             }
-            if(visible.isEmpty()) {
-                Column(Modifier.fillMaxWidth().heightIn(min=150.dp).padding(vertical=22.dp),
-                    horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center) {
-                    Text("你可以在这里记录本书的想法、划线、书签",fontSize=15.sp,lineHeight=23.sp,
-                        color=colors.onSurfaceVariant,textAlign=TextAlign.Center)
-                    TextButton(onNew) { Text("写一条笔记") }
-                }
-            } else LazyColumn(Modifier.fillMaxWidth().heightIn(max=280.dp)) {
-                items(visible,key={it.id}) { note ->
-                    Row(Modifier.fillMaxWidth().clickable { onOpen(note) }.padding(vertical=11.dp),
-                        verticalAlignment=Alignment.Top) {
-                        Column(Modifier.weight(1f)) {
-                            if(note.quote.isNotBlank())
-                                Text(note.quote,maxLines=2,overflow=TextOverflow.Ellipsis,fontSize=14.sp,
-                                    color=colors.onSurfaceVariant)
-                            if(note.thought.isNotBlank())
-                                Text(note.thought,Modifier.padding(top=3.dp),maxLines=2,overflow=TextOverflow.Ellipsis,
-                                    fontSize=15.sp)
-                            Text("第 ${note.page+1} 页",Modifier.padding(top=3.dp),fontSize=12.sp,color=colors.primary)
-                        }
-                        Icon(Icons.Outlined.ChevronRight,null,Modifier.size(18.dp),tint=colors.onSurfaceVariant)
+            Crossfade(targetState=kind,animationSpec=tween(180),label="notesTab") { tab ->
+                val visible=notes.filter { if(tab==0) !it.bookmark else it.bookmark }.sortedBy { it.page }
+                if(visible.isEmpty()) {
+                    Column(Modifier.fillMaxWidth().heightIn(min=150.dp).padding(vertical=22.dp),
+                        horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center) {
+                        Text("你可以在这里记录本书的想法、划线、书签",fontSize=15.sp,lineHeight=23.sp,
+                            color=colors.onSurfaceVariant,textAlign=TextAlign.Center)
+                        TextButton(onNew) { Text("写一条笔记") }
                     }
-                    HorizontalDivider(color=colors.outlineVariant.copy(alpha=.45f))
+                } else LazyColumn(Modifier.fillMaxWidth().heightIn(max=280.dp)) {
+                    items(visible,key={it.id}) { note ->
+                        Row(Modifier.fillMaxWidth().clickable { onOpen(note) }.padding(vertical=11.dp),
+                            verticalAlignment=Alignment.Top) {
+                            Column(Modifier.weight(1f)) {
+                                if(note.quote.isNotBlank())
+                                    Text(note.quote,maxLines=2,overflow=TextOverflow.Ellipsis,fontSize=14.sp,
+                                        color=colors.onSurfaceVariant)
+                                if(note.thought.isNotBlank())
+                                    Text(note.thought,Modifier.padding(top=3.dp),maxLines=2,overflow=TextOverflow.Ellipsis,
+                                        fontSize=15.sp)
+                                Text("第 ${note.page+1} 页",Modifier.padding(top=3.dp),fontSize=12.sp,color=colors.primary)
+                            }
+                            Icon(Icons.Outlined.ChevronRight,null,Modifier.size(18.dp),tint=colors.onSurfaceVariant)
+                        }
+                        HorizontalDivider(color=colors.outlineVariant.copy(alpha=.45f))
+                    }
                 }
             }
         }
@@ -403,13 +420,21 @@ internal fun FormatPanel(
                     FormatButton("首行缩进",{ expanded=if(expanded==1) -1 else 1 },Modifier.weight(1f))
                     FormatButton("翻页方式",{ expanded=if(expanded==2) -1 else 2 },Modifier.weight(1f))
                 }
-                if(expanded==0) {
+                AnimatedVisibility(expanded==0,enter=expandVertically(tween(180))+fadeIn(tween(150)),
+                    exit=shrinkVertically(tween(150))+fadeOut(tween(100))) {
                     Segment(listOf("衬线","无衬线","等宽"),fontIndex,onFont)
-                } else if(expanded==1) {
-                    Segment(listOf("保留原文","首行缩进","无缩进"),indent,onIndent)
-                    Text("首行缩进仅调整阅读排版，不修改原文件。",fontSize=12.sp,color=colors.onSurfaceVariant)
                 }
-                if(expanded==2) pageSettings()
+                AnimatedVisibility(expanded==1,enter=expandVertically(tween(180))+fadeIn(tween(150)),
+                    exit=shrinkVertically(tween(150))+fadeOut(tween(100))) {
+                    Column {
+                        Segment(listOf("保留原文","首行缩进","无缩进"),indent,onIndent)
+                        Text("首行缩进仅调整阅读排版，不修改原文件。",fontSize=12.sp,color=colors.onSurfaceVariant)
+                    }
+                }
+                AnimatedVisibility(expanded==2,enter=expandVertically(tween(180))+fadeIn(tween(150)),
+                    exit=shrinkVertically(tween(150))+fadeOut(tween(100))) {
+                    Column { pageSettings() }
+                }
                 TextButton(onReset) { Text("恢复默认排版",fontSize=13.sp) }
             } else {
                 pageSettings()
