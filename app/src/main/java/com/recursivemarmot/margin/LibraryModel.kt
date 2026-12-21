@@ -64,6 +64,24 @@ class LibraryModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            for(book in dao.shelf().first()) {
+                if(book.type!="EPUB" || !isRedirectTitle(book.title)) continue
+                ensureActive()
+                val source=file(book.id)
+                if(!source.isFile) continue
+                val title=epubShelfTitle(source,book.fileName,book.id)
+                dao.repairEpub(book,title)
+                withContext(Dispatchers.Main) {
+                    current?.takeIf { it.id==book.id && it.title==book.title }?.let {
+                        current=it.copy(title=title,fileName="$title.epub")
+                    }
+                }
+            }
+        }
+    }
+
     private suspend fun importOne(name: String, stream: InputStream): Pair<Book, Boolean> = gate.withLock {
         val temp = File.createTempFile("incoming", ".part", app.cacheDir)
         try {
@@ -74,8 +92,10 @@ class LibraryModel(private val app: Application) : AndroidViewModel(app) {
             val type = detect(temp, name)
             val count = if (type == "PDF") pdf(temp).use { it.pageCount } else readSections(temp, type).size
             require(count > 0) { "文档没有可读页面" }
-            val title = name.substringBeforeLast('.').ifBlank { "未命名文档" }
-            val book = known ?: Book(id, title, type, name, total = count)
+            val title = if(type=="EPUB") epubShelfTitle(temp,name,id)
+                else name.substringBeforeLast('.').ifBlank { "未命名文档" }
+            val fileName = if(type=="EPUB" && isRedirectTitle(name.substringBeforeLast('.'))) "$title.epub" else name
+            val book = known ?: Book(id, title, type, fileName, total = count)
             check(temp.renameTo(file(id))) { "写入失败，请检查剩余空间" }
             try { dao.add(book) } catch (e: Exception) { file(id).delete(); throw e }
             if (type == "PDF") viewModelScope.launch(Dispatchers.IO) {
@@ -144,19 +164,22 @@ class LibraryModel(private val app: Application) : AndroidViewModel(app) {
             catch(_:Exception){messages.emit("另存失败，请检查保存位置")}
         }
     }
+    internal val siteAccess=SiteAccess()
     internal fun downloadZ(url:String,agent:String,disposition:String?,mime:String?) = transfer(listOf(suspend {
         val cookies=android.webkit.CookieManager.getInstance()
         val session=client.newBuilder().followRedirects(false).retryOnConnectionFailure(false).build()
         var target=url
         var book:Pair<Book,Boolean>?=null
         for(step in 0..5){
-            require(isZLink(target)){"下载地址不在支持的站点内"}
+            require(siteAccess.approve(target,true)){"下载地址未获授权"}
+            val official=isZLink(target)
             val req=okhttp3.Request.Builder().url(target).header("User-Agent",agent)
-            cookies.getCookie(target)?.let {req.header("Cookie",it)}
+            if(official) cookies.getCookie(target)?.let {req.header("Cookie",it)}
             session.newCall(req.build()).execute().use {r->
-                r.headers("Set-Cookie").forEach {cookies.setCookie(target,it)}
+                if(official) r.headers("Set-Cookie").forEach {cookies.setCookie(target,it)}
                 if(r.isRedirect){
-                    target=r.request.url.resolve(r.header("Location").orEmpty())?.toString() ?: error("下载地址无效")
+                    val location=r.header("Location")?.takeIf { it.isNotBlank() } ?: error("缺少下载地址")
+                    target=r.request.url.resolve(location)?.toString() ?: error("下载地址无效")
                 }else{
                     require(r.code==200){"下载失败 HTTP "+r.code+"，请检查登录状态或额度"}
                     val type=r.header("Content-Type") ?: mime

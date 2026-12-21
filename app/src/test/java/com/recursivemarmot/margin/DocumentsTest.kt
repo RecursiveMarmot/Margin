@@ -109,6 +109,94 @@ class DocumentsTest {
         readSections(archive("word/document.xml" to """<!DOCTYPE w [<!ENTITY test "b">]><w/>"""),"DOCX")
     }
 
+    private fun titledEpub(metadata:String) = archive(
+        "META-INF/container.xml" to """<container><rootfile full-path="OPS/package.opf"/></container>""",
+        "OPS/package.opf" to """<package xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <metadata>$metadata</metadata>
+            <manifest><item id="titlepage" href="text/title.xhtml" media-type="application/xhtml+xml"/></manifest>
+            <spine><itemref idref="titlepage"/></spine></package>""",
+        "OPS/text/title.xhtml" to "<html><head><title>封面</title></head><body><h1>书名页标题</h1></body></html>")
+
+    @Test fun preferredEpubTitle() {
+        val f=titledEpub("""<dc:title id="sub">副标题</dc:title><dc:title id="main">金融 &amp; 市场</dc:title>
+            <meta refines="#main" property="title-type">main</meta>""")
+        assertEquals("金融 & 市场",epubShelfTitle(f,"redirection.epub","aaa"))
+        assertEquals("金融 & 市场",epubShelfTitle(f,"123456.epub","aaa"))
+    }
+    @Test fun repairRedirectedEpubNames(){
+        assertTrue(isRedirectTitle("Redirection (2)"))
+        assertFalse(isRedirectTitle("Redirection of Trade"))
+        val f=titledEpub("<dc:title>聪明的投资者</dc:title>")
+        assertEquals("聪明的投资者",epubShelfTitle(f,"redirection","bbb"))
+        assertEquals("书名页标题",epubShelfTitle(titledEpub(""),"redirection.bin","ccc"))
+        assertEquals("原文件名",epubShelfTitle(titledEpub(""),"原文件名.epub","ddd"))
+    }
+    @Test fun brokenEpubTitleFallback(){
+        val f=archive("other" to "missing")
+        assertEquals("未命名 EPUB · abcd1234",epubShelfTitle(f,"redirection.epub","abcd123456"))
+        assertEquals("原书",epubShelfTitle(f,"原书.epub","abcd"))
+    }
+
+    @Test fun shelfLayoutDefaults(){
+        assertEquals(3,shelfColumns(null))
+        assertEquals(3,shelfColumns(5))
+        for(i in 1..4) assertEquals(i,shelfColumns(i))
+    }
+
+    @Test fun epubCovers(){
+        fun cover(metadata:String,manifest:String):String? {
+            val f=archive("META-INF/container.xml" to """<container><rootfile full-path="OPS/book.opf"/></container>""",
+                "OPS/book.opf" to """<package><metadata>$metadata</metadata><manifest>$manifest</manifest></package>""",
+                "OPS/front.xhtml" to """<html><body><img src="../art/book%20one.jpg"/></body></html>""",
+                "art/book one.jpg" to "test")
+            return ZipFile(f).use { it.epubCoverEntry()?.name }
+        }
+        val picture="""<item id="pic" href="../art/book%20one.jpg" media-type="image/jpeg"/>"""
+        assertEquals("art/book one.jpg",cover("""<meta name="cover" content="pic"/>""",picture))
+        assertEquals("art/book one.jpg",cover("", """<item properties="cover-image" href="../art/book one.jpg"/>"""))
+        assertEquals("art/book one.jpg",cover("", """<item id="cover" media-type="application/xhtml+xml" href="front.xhtml"/>"""))
+        assertNull(cover("",picture))
+        assertNull(cover("", """<item properties="cover-image" href="https://example.com/art/book%20one.jpg"/>"""))
+    }
+
+    @Test fun epubBlankParagraphsAndImages(){
+        val f=archive(
+            "META-INF/container.xml" to """<container><rootfile full-path="OPS/book.opf"/></container>""",
+            "OPS/book.opf" to """<package><manifest><item id="c" href="c.xhtml"/></manifest><spine><itemref idref="c"/></spine></package>""",
+            "OPS/c.xhtml" to """<html><body>
+                <div><p>第一段</p></div>
+                <p>&#160;</p><div><p><br/></p></div>
+                <p style="line-height:400%">第二段<br/><br/>第三段</p>
+                <p><img src="i.jpg"/></p>
+            </body></html>""","OPS/i.jpg" to "image")
+        assertEquals("第一段\n第二段\n第三段",readSections(f,"EPUB").single())
+        val rich=layoutDoc(f,"EPUB")
+        assertEquals(listOf("OPS/i.jpg"),rich.images)
+        assertTrue(rich.html.contains("book.invalid/0"))
+        assertFalse(rich.html.contains("400%"))
+        assertEquals(1,org.jsoup.Jsoup.parse(rich.html).select("br").size)
+    }
+
+    @Test fun epubPositionsSurviveEmptySections(){
+        val parts=compactEpubSections(listOf("正文\n  ","\n \u00a0\n","\n下一段 ","with   spaces"))
+        assertEquals(4,parts.size)
+        val text=EpubText(parts)
+        assertEquals("正文\n下一段 with spaces",text.slice(0,text.length))
+        assertEquals(EpubPosition(2,1),text.position(3))
+        for(i in 0 until text.length){
+            val pos=text.position(i)
+            assertEquals(i,text.absolute(pos.section,pos.offset))
+        }
+    }
+
+    @Test fun epubLongParagraphHasNoArtificialBreak(){
+        val original="正常段落的第一行。".repeat(500)
+        val source=sections(original)
+        val flow=EpubText(compactEpubSections(source))
+        assertEquals(original,flow.slice(0,flow.length))
+        assertEquals(original.substring(307,1122),flow.slice(307,1122))
+    }
+
     @Test fun epubSpine() {
         val file = archive(
             "META-INF/container.xml" to """<container><rootfile full-path="EPUB/book.opf"/></container>""",

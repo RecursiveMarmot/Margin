@@ -12,6 +12,20 @@ class ProviderTest {
         assertTrue(isBookResponse("application/pdf","%PDF-".toByteArray()))
         assertTrue(isBookResponse("application/epub+zip","PK".toByteArray()))
     }
+    @Test fun externalLinksAreScoped(){
+        assertEquals("files.example.org",externalHost("https://files.example.org/book?id=123"))
+        assertTrue(matchesDomain("files.example.org","files.example.org"))
+        assertTrue(matchesDomain("cdn.files.example.org","files.example.org"))
+        assertFalse(matchesDomain("other.example.org","files.example.org"))
+        assertFalse(matchesDomain("badfiles.example.org","files.example.org"))
+        assertFalse(matchesDomain("files.example.org.evil.com","files.example.org"))
+        assertFalse(isZLink("https://cdn.files.example.org/book"))
+    }
+    @Test fun unsafeDestinationsRejected(){
+        for(url in listOf("file:///a","javascript:alert(1)","http://host.org","https://host.org:123",
+            "https://user@host.org","https://127.0.0.1","https://localhost","https://co.uk","https://[::1]"))
+            assertNull(url,externalHost(url))
+    }
     @Test fun sources(){
         assertEquals(listOf("Z-Library","Gutenberg","arXiv"),providers)
         assertEquals(listOf(0,1,2),providerIds(0))

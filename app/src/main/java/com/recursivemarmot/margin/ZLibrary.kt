@@ -1,6 +1,7 @@
 package com.recursivemarmot.margin
 
 import android.webkit.*
+import kotlinx.coroutines.*
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
@@ -16,6 +17,61 @@ internal fun isZLink(raw:String):Boolean {
     val u=raw.toHttpUrlOrNull() ?: return false
     return u.isHttps && u.port==443 && u.username.isEmpty() && u.password.isEmpty() &&
         listOf("z-lib.sk","z-library.sk","z-lib.fm").any {u.host==it || u.host.endsWith("."+it)}
+}
+
+// Match DNS labels, never arbitrary suffixes. No URLs or signed query strings are persisted.
+internal fun externalHost(raw:String):String? {
+    val u=raw.toHttpUrlOrNull() ?: return null
+    if(!u.isHttps || u.port!=443 || u.username.isNotEmpty() || u.password.isNotEmpty()) return null
+    if(u.host.endsWith(".") || u.host.endsWith(".local") || u.host.endsWith(".localhost") ||
+        u.topPrivateDomain()==null) return null
+    return u.host
+}
+
+internal fun matchesDomain(host:String,base:String)=host==base || host.endsWith("."+base)
+
+internal class DomainRequest(val host:String,val download:Boolean){
+    val answer=CompletableDeferred<Boolean>()
+}
+
+internal class SiteAccess {
+    private val allowed=mutableSetOf<String>()
+    var pending by mutableStateOf<DomainRequest?>(null)
+        private set
+
+    fun allows(raw:String):Boolean {
+        if(isZLink(raw)) return true
+        val host=externalHost(raw) ?: return false
+        return allowed.any { matchesDomain(host,it) }
+    }
+
+    suspend fun approve(raw:String,download:Boolean):Boolean=withContext(Dispatchers.Main.immediate){
+        if(allows(raw)) return@withContext true
+        val host=externalHost(raw) ?: return@withContext false
+        if(pending!=null) return@withContext false
+        val request=DomainRequest(host,download)
+        pending=request
+        try {
+            val ok=request.answer.await()
+            if(ok) allowed.add(host)
+            ok
+        } finally { pending=null }
+    }
+}
+
+@Composable
+internal fun DomainPrompt(access:SiteAccess){
+    val request=access.pending ?: return
+    val decline:()->Unit={ request.answer.complete(false) }
+    AlertDialog(onDismissRequest=decline,
+        title={Text(if(request.download) "允许从新域名下载？" else "允许访问新域名？")},
+        text={Column {
+            Text(request.host,color=MaterialTheme.colorScheme.primary,fontSize=18.sp)
+            Spacer(Modifier.height(12.dp))
+            Text("本次使用 Margin 期间，允许访问此域名及其子域名。请核对网址，勿在第三方页面输入图书馆账号密码。")
+        }},
+        confirmButton={TextButton({request.answer.complete(true)}){Text("允许")}},
+        dismissButton={TextButton(decline){Text("取消")}})
 }
 
 internal fun isBookResponse(type:String?,start:ByteArray):Boolean {
@@ -34,6 +90,8 @@ internal fun ZLibrary(vm:LibraryModel,initial:String,close:()->Unit){
     var message by remember {mutableStateOf("")}
     var loading by remember {mutableStateOf(true)}
     var query by remember {mutableStateOf("")}
+    val access=vm.siteAccess
+    val scope=rememberCoroutineScope()
     val web=remember {
         WebView(context).apply {
             settings.javaScriptEnabled=true
@@ -45,14 +103,28 @@ internal fun ZLibrary(vm:LibraryModel,initial:String,close:()->Unit){
             webViewClient=object:WebViewClient(){
                 override fun shouldOverrideUrlLoading(v:WebView,r:WebResourceRequest):Boolean {
                     if(!r.isForMainFrame) return false
-                    if(isZLink(r.url.toString())) return false
-                    message="已阻止站外跳转"
+                    val target=r.url.toString()
+                    if(access.allows(target)) return false
+                    loading=false
+                    if(externalHost(target)==null || r.method!="GET"){
+                        message="仅支持标准 HTTPS 网页和文件链接"
+                        return true
+                    }
+                    scope.launch {
+                        if(access.approve(target,false)) v.loadUrl(target)
+                        else message="已取消访问 "+r.url.host
+                    }
                     return true
                 }
                 override fun onPageStarted(v:WebView,url:String,icon:android.graphics.Bitmap?){
                     loading=true
                     message=""
-                    if(!isZLink(url)){v.stopLoading();message="不支持该地址";loading=false;return}
+                    if(!access.allows(url)){
+                        v.stopLoading()
+                        loading=false
+                        message="未授权的地址，已停止加载"
+                        return
+                    }
                     host=android.net.Uri.parse(url).host.orEmpty()
                 }
                 override fun onPageFinished(v:WebView,url:String){
@@ -97,7 +169,7 @@ internal fun ZLibrary(vm:LibraryModel,initial:String,close:()->Unit){
             setDownloadListener {url,agent,disposition,mime,size->
                 loading=false
                 message=when {
-                    !isZLink(url)->"此下载地址暂不支持"
+                    !isZLink(url) && externalHost(url)==null->"仅支持标准 HTTPS 下载地址"
                     size>256L*1024*1024->"文件超出 256 MB 上限"
                     vm.status.isNotEmpty()->"请等待当前导入完成"
                     else->{vm.downloadZ(url,agent ?: settings.userAgentString,disposition,mime);""}
@@ -110,7 +182,7 @@ internal fun ZLibrary(vm:LibraryModel,initial:String,close:()->Unit){
     BackHandler {if(web.canGoBack()) web.goBack() else close()}
     Row(Modifier.fillMaxWidth()){
         TextButton(close){Text("关闭")}
-        Text(host,Modifier.weight(1f).padding(vertical=13.dp),maxLines=1,fontSize=13.sp)
+        Text(host,Modifier.weight(1f).padding(vertical=13.dp),fontSize=13.sp)
         TextButton({web.loadUrl(zHome)}){Text("首页")}
         TextButton({web.reload()}){Text("刷新")}
     }

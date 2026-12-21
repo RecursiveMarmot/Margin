@@ -75,6 +75,7 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
     var select by remember { mutableStateOf(false) }
     var selection by remember { mutableStateOf<List<Glyph>>(emptyList()) }
     var rich by rememberSaveable { mutableStateOf(false) }
+    val epub = book.type=="EPUB"
     val formatted = book.type in listOf("EPUB","DOCX")
     var pages by remember { mutableStateOf<List<String>?>(null) }
     var error by remember { mutableStateOf(false) }
@@ -116,7 +117,7 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
     var quoteStart by remember { mutableIntStateOf(-1) }
     var touchY by remember { mutableFloatStateOf(.45f) }
     val trim = options[intPreferencesKey("trimPdf")] != 0
-    val modeKey = if (original) "pdfScroll" else if (reading) "readingScroll" else "scroll"
+    val modeKey = if (original) "pdfScroll" else if (reading) "readingScroll" else if(epub) "epubScroll" else "scroll"
     val scroll = continuousReading(options[intPreferencesKey(modeKey)])
     val size = options[intPreferencesKey("size")] ?: 19
     val paper = options[intPreferencesKey("paper")] ?: 0
@@ -184,8 +185,11 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
             }
         }
         if (!isPdf && show) header()
-        if (rich) RichView(file,book.type,night,size,paper,fontIndex,leading,gutter.value.toInt()) else key(scroll,reading) {
-            val pagedText = reading && !scroll
+        if (rich) RichView(file,book.type,night,size,paper,fontIndex,leading,gutter.value.toInt(),epub && !scroll,tapMode) else key(scroll,reading) {
+            val epubPaged = epub && !scroll
+            val pagedText = (reading || epub) && !scroll
+            val flow = remember(pages,epubPaged) { if(epubPaged) pages?.let(::EpubText) else null }
+            var epubStep by remember { mutableIntStateOf(0) }
             val savedPlace = options[longPreferencesKey("sheet:"+book.id)] ?: 0L
             var anchor by rememberSaveable { mutableIntStateOf(
                 if (savedPlace.shr(32).toInt() == page) savedPlace.toInt() else 0) }
@@ -209,7 +213,7 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
             fun seek(target: Int) {
                 if (target != page) {
                     previousPage = page
-                    previousOffset = if (pagedText) sheets.getOrNull(sheetIndex)?.start ?: 0 else 0
+                    previousOffset = if(epubPaged) anchor else if (pagedText) sheets.getOrNull(sheetIndex)?.start ?: 0 else 0
                 }
                 if (isPdf) show = false
                 jump(target)
@@ -217,6 +221,11 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
             fun turn(delta: Int) {
                 if (isPdf) show = false
                 if (!pagedText) { jump(page+delta); return }
+                if(epubPaged) {
+                    selected=""
+                    epubStep=delta
+                    return
+                }
                 val next = sheets.getOrNull(sheetIndex+delta)
                 if (next != null) {
                     anchor = next.start
@@ -231,7 +240,7 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                     select || selected.isNotEmpty() -> clearSelection()
                     direction == 0 || tapMode == 2 || scroll -> show = !show
                     else -> {
-                        show = false
+                        if(!epub) show = false
                         turn(if (tapMode == 1) -direction else direction)
                     }
                 }
@@ -293,6 +302,7 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                         converted!!
                     } else Rebuilt(pages?.getOrNull(i) ?: return)
                     val text=doc.text
+                    if(epub && scroll && text.isBlank()) return
                     val annotated = remember(text,notes,i,reading,size) {
                         buildAnnotatedString {
                             append(if (reading) styledReading(text,size) else AnnotatedString(text))
@@ -312,10 +322,11 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                             onValueChange = {
                                 field = it
                                 if (!it.selection.collapsed) {
-                                    quoteStart = base + it.selection.min
+                                    val pos=flow?.position(base+it.selection.min)
+                                    quoteStart = pos?.offset ?: (base+it.selection.min)
                                     selected = it.text.substring(it.selection.min, it.selection.max)
                                     show = true
-                                    selectedPage=i
+                                    selectedPage=pos?.section ?: i
                                     if (i != page && !scroll) jump(i)
                                 } else if (page == i) selected = ""
                             }, readOnly = true, textStyle = style, modifier = modifier)
@@ -343,6 +354,36 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                         }.padding(horizontal=gutter,vertical=10.dp)) {
                             val w = constraints.maxWidth
                             val h = constraints.maxHeight
+                            if(flow!=null) {
+                                if(flow.length==0) return@BoxWithConstraints
+                                val pagination=remember(flow,measurer,style,w,h) {
+                                    EpubPagination(flow,measurer,style,w,(h-4).coerceAtLeast(1))
+                                }
+                                val offset=flow.absolute(i,anchor)
+                                val start=if(flow.slice(offset,offset+1).isBlank() && offset+1<flow.length) offset+1 else offset
+                                val end=pagination.end(start)
+                                val value=remember(start,end,notes,flow) { flow.highlighted(start,end,notes) }
+                                LaunchedEffect(i,anchor) { vm.saveSheet(book.id,i,anchor) }
+                                LaunchedEffect(epubStep) {
+                                    if(epubStep!=0) {
+                                        val next=if(epubStep>0) end else pagination.before(start)
+                                        if(next in 0 until flow.length && next!=start) {
+                                            val place=flow.position(next)
+                                            anchor=place.offset
+                                            page=place.section
+                                        }
+                                        epubStep=0
+                                    }
+                                }
+                                key(start) {
+                                    val entrance=remember { androidx.compose.animation.core.Animatable(if(motion==0) 0f else 1f) }
+                                    LaunchedEffect(Unit){ entrance.animateTo(1f,androidx.compose.animation.core.tween(140)) }
+                                    readable(value,Modifier.fillMaxWidth().graphicsLayer {
+                                        translationX=(1-entrance.value)*this.size.width*.08f
+                                    },start)
+                                }
+                                return@BoxWithConstraints
+                            }
                             val overhead=with(androidx.compose.ui.platform.LocalDensity.current) { 70.dp.roundToPx() }
                             val parts = remember(measurer,annotated,style,w,h,doc.figures,overhead) {
                                 val pieces=contentPieces(text).flatMap { chunk ->
@@ -398,12 +439,13 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                     .pointerInput(Unit) { awaitEachGesture {
                         touchY=awaitFirstDown(false,PointerEventPass.Initial).position.y/this.size.height
                         figureDown=false
-                    } }.then(if (reading) Modifier.pointerInput(scroll) {
+                    } }.then(if (reading || epubPaged) Modifier.pointerInput(scroll) {
                     observeReadingTaps { if(!figureDown) onTextTap(it) }
                 } else Modifier)) {
                     when {
                         error -> Text("读取失败，请重新导入文档",Modifier.align(Alignment.Center))
                         !isPdf && pages == null -> CircularProgressIndicator(Modifier.align(Alignment.Center))
+                        epubPaged -> content(page)
                         pagedText -> key(page) { content(page) }
                         scroll -> LazyColumn(Modifier.fillMaxSize(),state = list, userScrollEnabled = !zoom,
                             verticalArrangement = Arrangement.spacedBy(if (isPdf) 4.dp else 0.dp)) {
@@ -467,7 +509,7 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                                 else Spacer(Modifier.weight(1f))
                                 Column(Modifier.clickable { navigating=true }.padding(horizontal=8.dp),
                                     horizontalAlignment=Alignment.CenterHorizontally) {
-                                    Text(""+(if(drag<0) page+1 else drag.toInt()+1)+" / "+book.total,fontSize=13.sp)
+                                    Text((if(epubPaged) "位置 " else "")+(if(drag<0) page+1 else drag.toInt()+1)+" / "+book.total,fontSize=13.sp)
                                     if (pagedText && sheets.size>1 && drag<0)
                                         Text("第 "+(sheetIndex+1)+"/"+sheets.size+" 屏",fontSize=11.sp,color=colors.onSurfaceVariant)
                                 }
@@ -522,7 +564,7 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
             if (more) {
                 BackHandler { more=false }
                 TextButton({ more=false }) { Text("‹  返回主题与排版") }
-                if(!scroll) {
+                if(!scroll && !rich) {
                     Text("翻页效果")
                     Segment(if(reading) listOf("平移","即时","淡入") else listOf("平移","即时"),motion) { vm.set("motion",it) }
                     Group {
@@ -530,13 +572,13 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                         ToggleRow("左边缘滑动调亮度",light) { vm.set("swipeLight",if(it) 1 else 0) }
                     }
                 }
-                if (!rich) {
+                if (!rich || epub) {
                     Text("翻页方式")
                     Segment(listOf(if(original) "单页全屏" else "左右分页","上下滚动"),if(scroll) 1 else 0) {
                         vm.set(modeKey,it)
                     }
                 }
-                if(isPdf && !scroll) {
+                if((isPdf || epub) && !scroll) {
                     Text("点按翻页")
                     Segment(listOf("右侧下一页","左侧下一页","仅滑动"),tapMode) { vm.set("tapMode",it) }
                 }
@@ -560,7 +602,7 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                     Slider(brightness ?: .5f,{brightness=it},Modifier.weight(1f),valueRange=.04f..1f)
                     TextButton({brightness=null}) { Text(if(brightness==null) "跟随系统" else "还原") }
                 }
-                if(!rich) Group {
+                if(!rich || epub) Group {
                     Entry(Icons.Outlined.Swipe,if(isPdf) "翻页与文档" else "翻页方式",
                         if(scroll) "上下滚动" else "左右翻页") { more=true }
                 }

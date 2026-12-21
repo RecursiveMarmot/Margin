@@ -48,6 +48,18 @@ interface Catalog {
     @Query("SELECT * FROM Book WHERE id=:id")
     suspend fun find(id: String): Book?
 
+    @Query("UPDATE Book SET title=:title, fileName=:name WHERE id=:id AND title=:old")
+    suspend fun renameBook(id:String,old:String,title:String,name:String):Int
+
+    @Query("UPDATE Note SET title=:title WHERE book=:id AND title=:old")
+    suspend fun renameNotes(id:String,old:String,title:String)
+
+    @Transaction
+    suspend fun repairEpub(book:Book,title:String) {
+        if(renameBook(book.id,book.title,title,"$title.epub")==1)
+            renameNotes(book.id,book.title,title)
+    }
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun add(book: Book): Long
 

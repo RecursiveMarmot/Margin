@@ -6,6 +6,12 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.runtime.saveable.rememberSaveable
+import android.view.MotionEvent
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.*
 import org.jsoup.Jsoup
@@ -47,7 +53,7 @@ fun layoutDoc(file:File,type:String):LayoutDoc = ZipFile(file).use { zip ->
         val items = manifest.select("item").associate { it.id() to it.attr("href") }
         val rules = Safelist.relaxed().addTags("figure","figcaption","sup","sub","section","del","ruby","rt")
             .addAttributes(":all","style").removeAttributes("a","href")
-        manifest.select("itemref").joinToString("<hr>") { item ->
+        manifest.select("itemref").joinToString("\n") { item ->
             val path = resolve(opf,items.getValue(item.attr("idref")))
             val body = xml(path).selectFirst("body") ?: return@joinToString ""
             body.select("img,image").forEach {
@@ -55,9 +61,22 @@ fun layoutDoc(file:File,type:String):LayoutDoc = ZipFile(file).use { zip ->
                 if (src.isBlank()) it.replaceWith(Element("small").text("［图片不可用］"))
                 else it.tagName("img").attr("src",src)
             }
+            // Remove visual spacer paragraphs without dropping images, tables or verse.
+            body.select("p,div,span,section,h1,h2,h3,h4,h5,h6").asReversed().forEach { el ->
+                if(el.childrenSize()==0 || el.children().all { it.normalName()=="br" }) {
+                    if(el.text().all { it.isWhitespace() || it=='\u200b' || it=='\ufeff' }) el.remove()
+                }
+            }
+            body.select("br").forEach { br ->
+                val parent=br.parent() ?: return@forEach
+                val prev=br.previousSibling()
+                val next=br.nextSibling()
+                if(prev==null || next==null || prev is Element && (prev.isBlock || prev.normalName()=="br") ||
+                    next is Element && next.isBlock || parent.normalName()=="body") br.remove()
+            }
             body.select("[style]").forEach { el ->
                 val safe = el.attr("style").split(';').filter {
-                    Regex("""(?i)\s*(text-align|text-indent|font-weight|font-style|font-size|line-height|vertical-align)\s*:\s*[-. a-z0-9%]+""").matches(it)
+                    Regex("""(?i)\s*(text-align|text-indent|font-weight|font-style|vertical-align)\s*:\s*[-. a-z0-9%]+""").matches(it)
                 }
                 el.attr("style",safe.joinToString(";"))
             }
@@ -122,8 +141,14 @@ fun layoutDoc(file:File,type:String):LayoutDoc = ZipFile(file).use { zip ->
     LayoutDoc(html,images)
 }
 
+// CSS columns overflow horizontally. Keep the WebView offline and JavaScript disabled.
+private class ColumnReader(ctx:android.content.Context):WebView(ctx) {
+    fun columns():Int=if(width>0) (computeHorizontalScrollRange().toFloat()/width).roundToInt().coerceAtLeast(1) else 1
+}
+
 @Composable
-fun RichView(file:File,type:String,night:Boolean,size:Int,paper:Int,font:Int,leading:Double,gutter:Int) {
+fun RichView(file:File,type:String,night:Boolean,size:Int,paper:Int,font:Int,leading:Double,gutter:Int,
+             paged:Boolean=false,tapMode:Int=0) {
     var doc by remember(file) { mutableStateOf<LayoutDoc?>(null) }
     var failed by remember(file) { mutableStateOf(false) }
     LaunchedEffect(file) {
@@ -135,27 +160,93 @@ fun RichView(file:File,type:String,night:Boolean,size:Int,paper:Int,font:Int,lea
         if (failed) Text("无法呈现图文，请切换文字模式") else CircularProgressIndicator()
         return
     }
-    Text("图文预览 · 滚动阅读，切回文字模式可记笔记",Modifier.padding(8.dp),style=MaterialTheme.typography.labelMedium)
+    var index by rememberSaveable(file.path) { mutableIntStateOf(0) }
+    var count by remember { mutableIntStateOf(1) }
+    var reader by remember { mutableStateOf<ColumnReader?>(null) }
+    fun turn(delta:Int) {
+        val web=reader ?: return
+        count=web.columns()
+        index=(index+delta).coerceIn(0,count-1)
+        web.scrollTo(index*web.width,0)
+    }
+    if(paged) Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,
+        verticalAlignment=Alignment.CenterVertically){
+        TextButton({turn(-1)},enabled=index>0){Text("上一页")}
+        Text("图文 · ${index+1} / $count",style=MaterialTheme.typography.labelMedium)
+        TextButton({turn(1)},enabled=index+1<count){Text("下一页")}
+    } else Text("图文预览 · 滚动阅读，切回文字模式可记笔记",Modifier.padding(8.dp),style=MaterialTheme.typography.labelMedium)
     val bg = if (night) "#191918" else "#"+papers.getOrElse(paper){papers.first()}.toString(16).takeLast(6)
     val family=listOf("serif","sans-serif","monospace").getOrElse(font){"serif"}
     val ink = if (night) "#d1cdc4" else "#242321"
-    key(night,size,paper,font,leading,gutter) {
-        AndroidView(modifier=Modifier.fillMaxSize(),factory={ ctx ->
-            WebView(ctx).apply {
+    val epubStyle=if(type=="EPUB") """
+        p,div,section,figure,pre{margin:0;padding:0}
+        p+p{margin-top:.28em}
+        p:empty,div:empty{display:none}
+        h1,h2,h3,h4,h5,h6{margin:.55em 0 .35em;break-after:avoid;line-height:1.35}
+        blockquote{margin:.35em .6em}
+        img{max-width:100%!important;height:auto!important;object-fit:contain}
+        pre{white-space:pre-wrap}
+    """ else ""
+    BoxWithConstraints(Modifier.fillMaxSize()){
+    val columnHeight=(maxHeight.value.toInt()-22).coerceAtLeast(1)
+    val pageStyle=if(paged) """
+        html{overflow-y:hidden;overflow-x:auto}
+        body{margin:10px ${gutter}px;height:${columnHeight}px;column-count:1;column-fill:auto;
+             column-gap:${2*gutter}px;orphans:1;widows:1;-webkit-text-size-adjust:100%}
+        img{width:auto!important;max-height:${columnHeight}px!important;break-inside:avoid}
+        table{display:table;width:100%;table-layout:fixed;overflow-wrap:anywhere}
+        td,th{padding:2px;min-width:0}
+    """ else ""
+    key(night,size,paper,font,leading,gutter,paged,columnHeight,tapMode) {
+        AndroidView(modifier=Modifier.fillMaxSize().clipToBounds(),factory={ ctx ->
+            ColumnReader(ctx).apply {
+                if(paged) {
+                    reader=this
+                    isHorizontalScrollBarEnabled=false
+                    isVerticalScrollBarEnabled=false
+                    overScrollMode=android.view.View.OVER_SCROLL_NEVER
+                    var x=0f
+                    var y=0f
+                    val density=resources.displayMetrics.density
+                    setOnTouchListener { _,event ->
+                        when(event.actionMasked) {
+                            MotionEvent.ACTION_DOWN -> { x=event.x; y=event.y }
+                            MotionEvent.ACTION_UP -> {
+                                val dx=event.x-x
+                                val dy=event.y-y
+                                if(abs(dx)>36*density && abs(dx)>abs(dy)) turn(if(dx<0) 1 else -1)
+                                else if(abs(dx)<8*density && abs(dy)<8*density && tapMode!=2) {
+                                    val side=tapZone(x,width)
+                                    if(side!=0) turn(if(tapMode==1) -side else side)
+                                }
+                            }
+                        }
+                        true
+                    }
+                }
                 settings.apply {
                     javaScriptEnabled=false
                     allowFileAccess=false
                     allowContentAccess=false
                     blockNetworkLoads=true
-                    builtInZoomControls=true
+                    builtInZoomControls=!paged
                     displayZoomControls=false
                 }
                 setBackgroundColor(android.graphics.Color.parseColor(bg))
                 webViewClient=object:WebViewClient() {
+                    override fun onPageFinished(view:WebView,url:String) {
+                        if(paged) view.postVisualStateCallback(1,object:WebView.VisualStateCallback(){
+                            override fun onComplete(requestId:Long) {
+                                if(reader===view) turn(0)
+                            }
+                        })
+                    }
                     override fun shouldOverrideUrlLoading(view:WebView,request:WebResourceRequest)=true
-                    override fun shouldInterceptRequest(view:WebView,request:WebResourceRequest):WebResourceResponse {
+                    override fun shouldInterceptRequest(view:WebView,request:WebResourceRequest):WebResourceResponse? {
                         fun reject() = WebResourceResponse("text/plain",null,null)
                         val uri = request.url
+                        // loadDataWithBaseURL may dispatch the generated main document here.
+                        if(request.isForMainFrame && (uri.scheme=="data" || uri.host=="book.invalid")) return null
                         if (uri.host!="book.invalid") return reject()
                         val name = layout.images.getOrNull(uri.lastPathSegment?.toIntOrNull() ?: -1) ?: return reject()
                         return runCatching {
@@ -173,9 +264,10 @@ fun RichView(file:File,type:String,night:Boolean,size:Int,paper:Int,font:Int,lea
                     <style>body{background:$bg;color:$ink;font:${size}px $family;margin:16px ${gutter}px;line-height:$leading;overflow-wrap:anywhere}
                     img{display:block;max-width:100%;height:auto;margin:auto}table{border-collapse:collapse;display:block;overflow:auto}
                     td,th{border:1px solid #888;padding:6px;min-width:4em}td p{margin:0}blockquote{margin:1em;border-left:3px solid #579ddd;padding-left:1em}
-                    h1{font-size:1.5em}h2{font-size:1.3em}pre{white-space:pre-wrap}</style>"""
+                    h1{font-size:1.5em}h2{font-size:1.3em}pre{white-space:pre-wrap}$epubStyle$pageStyle</style>"""
                 loadDataWithBaseURL("https://book.invalid/",head+layout.html,"text/html","UTF-8",null)
             }
-        },onRelease={ it.destroy() })
+        },onRelease={ if(reader===it) reader=null; it.destroy() })
+    }
     }
 }

@@ -67,7 +67,7 @@ private fun decode(bytes: ByteArray): String {
     return text.replace("\r\n", "\n").replace('\r', '\n')
 }
 
-// Keep stable source offsets when the font changes. Long sections scroll within a page.
+// Stable source positions used by the shelf, notes, chapter index and AI citations.
 fun sections(text: String): List<String> {
     val result = ArrayList<String>()
     var start = 0
@@ -162,6 +162,7 @@ fun readSections(file: File, type: String): List<String> {
         val plain = body.toString().trim()
         if (plain.isEmpty() && layoutDoc(file,type).images.isNotEmpty())
             listOf("本书为图片内容，请点击顶部「图文」阅读。")
+        else if(type=="EPUB") compactEpubSections(sections(plain))
         else sections(plain)
     }
 }

@@ -9,6 +9,7 @@ import androidx.activity.compose.*
 import androidx.activity.result.contract.ActivityResultContracts.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,8 +33,6 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.sync.withPermit
-import java.io.File
 
 class MainActivity : ComponentActivity() {
     var volumeTurn: ((Int)->Unit)? = null
@@ -131,6 +130,7 @@ fun Home(vm: LibraryModel) {
         primaryContainer=Color(0xffffe2d5),onPrimaryContainer=Color(0xff571e34))
     MaterialTheme(colorScheme=palette,shapes=Shapes(small=RoundedCornerShape(12.dp),
         medium=RoundedCornerShape(16.dp),large=RoundedCornerShape(22.dp),extraLarge=RoundedCornerShape(28.dp))) {
+        DomainPrompt(vm.siteAccess)
         val bar = remember { SnackbarHostState() }
         LaunchedEffect(vm) { vm.messages.collect { bar.showSnackbar(it) } }
         var tab by rememberSaveable { mutableIntStateOf(0) }
@@ -195,31 +195,38 @@ fun Home(vm: LibraryModel) {
     }
 }
 
+internal fun shelfColumns(value:Int?)=value?.takeIf { it in 1..4 } ?: 3
+
+private val sortLabels=listOf("最近","新入","进度","书名","格式")
+
+private data class ShelfItem(val book:Book?=null,val novel:TxtNovel?=null) {
+    val id=book?.id ?: "novel:"+novel!!.hit.url
+    val title=book?.title ?: novel!!.hit.title
+    val type=book?.type ?: "网文"
+    val progress=if(book==null || book.opened==0L) 0f else book.fraction()
+}
+
+private fun Book.fraction()=((page+1f)/total.coerceAtLeast(1)).coerceIn(0f,1f)
+
 @Composable
-fun Cover(book: Book, file: File) {
-    val thumbnail by produceState<ImageBitmap?>(null, book.id) {
-        if (book.type == "PDF") {
-            value = withContext(Dispatchers.IO) {
-                rendering.withPermit {
-                    runCatching { render(file, 0, 256).asImageBitmap() }.getOrNull()
+private fun ContinueBook(book:Book,vm:LibraryModel) {
+    val fraction=book.fraction()
+    Surface(onClick={vm.open(book)},color=colors.surface,shape=RoundedCornerShape(14.dp)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=8.dp),
+            verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
+            Box(Modifier.width(34.dp)){ShelfCover(book.id,book.title,book.type,vm.file(book.id),true)}
+            Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(4.dp)){
+                Text(book.title,fontSize=16.sp,lineHeight=21.sp,fontWeight=FontWeight.SemiBold,
+                    maxLines=1,overflow=TextOverflow.Ellipsis)
+                Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(9.dp)){
+                    Text("继续阅读",fontSize=12.sp,lineHeight=16.sp,color=colors.primary)
+                    LinearProgressIndicator(progress={fraction},modifier=Modifier.weight(1f).height(3.dp),
+                        trackColor=colors.outlineVariant)
+                    Text("${(fraction*100).toInt()}%",fontSize=12.sp,lineHeight=16.sp,color=colors.onSurfaceVariant)
                 }
             }
+            Icon(Icons.Outlined.ChevronRight,null,Modifier.size(19.dp),tint=colors.onSurfaceVariant)
         }
-    }
-    val cover = thumbnail
-    if (cover != null) {
-        Image(cover, null, Modifier.fillMaxWidth().aspectRatio(.69f).clip(RoundedCornerShape(4.dp))
-            .border(1.dp, colors.outlineVariant), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
-        return
-    }
-    val shades = listOf(0xff812939,0xff1a395b,0xff266054,0xff6f5037,0xff445277)
-    val shade = Color(shades[(book.id.first().code % shades.size)])
-    Box(Modifier.fillMaxWidth().aspectRatio(.69f).clip(RoundedCornerShape(4.dp))
-        .background(Brush.horizontalGradient(listOf(shade,Color.Black.copy(alpha = .2f),shade),
-            endX = 24f)).background(shade).padding(7.dp).border(.5.dp,Color(0x60ffefd3)).padding(8.dp)) {
-        Text(book.title, Modifier.padding(top = 10.dp), color = Color(0xfffff3df), fontFamily = FontFamily.Serif,
-            fontSize = 16.sp, lineHeight = 22.sp, maxLines = 4, overflow = TextOverflow.Ellipsis)
-        Text(book.type, Modifier.align(Alignment.BottomCenter), color = Color(0xffe5cba6), fontSize = 10.sp)
     }
 }
 
@@ -235,18 +242,10 @@ fun Shelf(vm: LibraryModel, books: List<Book>, pick: () -> Unit) {
     var favorites by rememberSaveable { mutableStateOf(false) }
     var selected by remember { mutableStateOf<Book?>(null) }
     var confirm by remember { mutableStateOf(false) }
-    var list by rememberSaveable { mutableStateOf(false) }
-    var ordering by rememberSaveable { mutableIntStateOf(0) }
+    val options by vm.options.collectAsState()
+    val columns=shelfColumns(options[intPreferencesKey("shelfColumns")])
+    val ordering=options[intPreferencesKey("shelfOrder")]?.takeIf { it in sortLabels.indices } ?: 0
     var arrange by remember { mutableStateOf(false) }
-    val visible = remember(books,query,favorites,ordering) {
-        val results = books.filter { (!favorites || it.favorite) &&
-            (it.title.contains(query,true) || it.fileName.contains(query,true)) }
-        when(ordering) {
-            1 -> results.sortedBy { it.title }
-            2 -> results.sortedBy { it.type }
-            else -> results.sortedByDescending { it.opened }
-        }
-    }
     val recent = books.maxByOrNull { it.opened }?.takeIf { it.opened>0 && !filter && !favorites }
     BackHandler(filter || favorites) {
         if(filter) { filter=false; query="" } else favorites=false
@@ -260,82 +259,113 @@ fun Shelf(vm: LibraryModel, books: List<Book>, pick: () -> Unit) {
     val catalogs by produceState(emptyList<TxtNovel>(),serial==null,vm.transfers.running){
         value=withContext(Dispatchers.IO){readCatalogs(vm.transfers.folder)}
     }
-    heading("书架") {
-        action(Icons.Outlined.Search,"搜索书架") { filter=!filter; query="" }
-        action(Icons.Outlined.MoreHoriz,"书架布局与排序") { arrange=true }
-        FilledIconButton(pick) { Icon(Icons.Outlined.Add,"导入文件") }
+    val visible=remember(books,catalogs,query,favorites,ordering) {
+        val rows=buildList {
+            books.filter { (!favorites || it.favorite) && (it.title.contains(query,true) ||
+                it.fileName.contains(query,true)) }.forEach { add(ShelfItem(book=it)) }
+            if(!favorites) catalogs.distinctBy { it.hit.url }.filter { it.hit.title.contains(query,true) }
+                .forEach { add(ShelfItem(novel=it)) }
+        }
+        when(ordering){
+            1 -> rows.sortedByDescending { it.book?.added ?: 0L }
+            2 -> rows.sortedByDescending { it.progress }
+            3 -> rows.sortedBy { it.title.lowercase() }
+            4 -> rows.sortedBy { it.type }
+            else -> rows.sortedByDescending { it.book?.opened ?: 0L }
+        }
     }
-    if (filter) field(query,"搜索书名或文件名",{ query=it })
-    if(arrange) Panel("显示与排序",{ arrange=false }) {
-        Segment(listOf("封面","列表"),if(list) 1 else 0) { list=it==1 }
-        Group {
-            listOf("最近阅读","按书名","按格式").forEachIndexed { i,label ->
-                Entry(if(i==ordering) Icons.Outlined.CheckCircle else Icons.Outlined.Circle,label) {
-                    ordering=i; arrange=false
+    val grid=rememberLazyGridState()
+    val empty=books.isEmpty() && catalogs.isEmpty()
+    Row(Modifier.fillMaxWidth().padding(start=18.dp,end=6.dp,top=4.dp,bottom=4.dp),
+        verticalAlignment=Alignment.CenterVertically){
+        Text("书架",fontSize=26.sp,fontWeight=FontWeight.Bold)
+        Text("  "+visible.size,Modifier.weight(1f),color=colors.onSurfaceVariant,fontSize=14.sp)
+        action(if(filter) Icons.Outlined.Close else Icons.Outlined.Search,"搜索书架") { filter=!filter; query="" }
+        TextButton({arrange=true},contentPadding=PaddingValues(horizontal=6.dp)) {
+            Icon(if(columns==1) Icons.Outlined.ViewList else Icons.Outlined.GridView,"书架布局",Modifier.size(19.dp))
+            Text(" ${columns}列",fontSize=14.sp)
+        }
+        TextButton(pick,contentPadding=PaddingValues(horizontal=8.dp)){
+            Icon(Icons.Outlined.Add,null,Modifier.size(20.dp))
+            Text("导入",fontSize=14.sp)
+        }
+    }
+    if(filter) field(query,"搜索书名或文件名",{query=it})
+    if(arrange) Panel("书架布局",{arrange=false}){
+        Segment(listOf("1列","2列","3列","4列"),columns-1){
+            vm.set("shelfColumns",it+1)
+            arrange=false
+        }
+        Text("一列显示详细列表，二至四列显示封面。",fontSize=13.sp,color=colors.onSurfaceVariant)
+    }
+    if(!empty) Row(Modifier.fillMaxWidth().padding(horizontal=6.dp),
+        verticalAlignment=Alignment.CenterVertically){
+        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState())){
+            sortLabels.forEachIndexed { i,label ->
+                val active=i==ordering
+                Column(Modifier.selectable(active,onClick={ vm.set("shelfOrder",i) })
+                    .widthIn(min=50.dp).heightIn(min=44.dp).padding(horizontal=10.dp),
+                    horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center) {
+                    Text(label,fontSize=15.sp,fontWeight=if(active) FontWeight.Bold else FontWeight.Normal,
+                        color=if(active) colors.primary else colors.onSurfaceVariant)
+                    Spacer(Modifier.padding(top=4.dp).size(16.dp,2.dp)
+                        .background(if(active) colors.primary else Color.Transparent,RoundedCornerShape(2.dp)))
                 }
             }
         }
+        IconToggleButton(favorites,{favorites=it}){
+            Icon(if(favorites) Icons.Outlined.Star else Icons.Outlined.StarOutline,
+                if(favorites) "显示全部" else "只看收藏")
+        }
     }
-    LazyVerticalGrid(if(list) GridCells.Fixed(1) else GridCells.Adaptive(96.dp),
-        contentPadding=PaddingValues(horizontal=18.dp,vertical=12.dp),
-        horizontalArrangement=Arrangement.spacedBy(16.dp),verticalArrangement=Arrangement.spacedBy(14.dp)) {
-        for(n in catalogs) if(!favorites && n.hit.title.contains(query,true)) item(span={GridItemSpan(maxLineSpan)}){
-            TextButton({serial=n},Modifier.fillMaxWidth()){
-                Text(n.hit.title,Modifier.weight(1f))
-                Text(if(vm.transfers.running && vm.transfers.active?.hit?.url==n.hit.url)"下载中" else "网文 · ${n.rows.size} 章  ›")
-            }
-        }
-        if (recent!=null) item(span={ GridItemSpan(maxLineSpan) }) {
-            Surface(onClick={ vm.open(recent) },color=colors.surface,shape=RoundedCornerShape(22.dp)) {
-                Row(Modifier.padding(17.dp),verticalAlignment=Alignment.CenterVertically,
-                    horizontalArrangement=Arrangement.spacedBy(18.dp)) {
-                    Box(Modifier.width(86.dp)) { Cover(recent,vm.file(recent.id)) }
-                    Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(8.dp)) {
-                        Text("继续阅读",color=colors.primary,fontSize=13.sp,fontWeight=FontWeight.Bold)
-                        Text(recent.title,fontFamily=FontFamily.Serif,fontSize=20.sp,lineHeight=25.sp,
-                            maxLines=2,overflow=TextOverflow.Ellipsis,fontWeight=FontWeight.SemiBold)
-                        val fraction=(recent.page+1f)/recent.total
-                        LinearProgressIndicator(progress={ fraction }, modifier=Modifier.fillMaxWidth().height(4.dp),
-                            trackColor=colors.surfaceVariant)
-                        Text(recent.type+"   ·   已读 "+(fraction*100).toInt()+"%",fontSize=13.sp,color=colors.onSurfaceVariant)
-                    }
-                }
-            }
-        }
-        if(books.isNotEmpty()) item(span={ GridItemSpan(maxLineSpan) }) {
-            Row(verticalAlignment=Alignment.CenterVertically) {
-                Text(if(filter) "搜索结果" else if(favorites) "我的收藏" else "全部藏书",
-                    fontWeight=FontWeight.Bold,fontSize=22.sp)
-                Text("  "+visible.size,color=colors.onSurfaceVariant,modifier=Modifier.weight(1f))
-                TextButton({ favorites=!favorites }) { Text(if(favorites) "显示全部" else "只看收藏") }
-            }
-        }
-        if(visible.isEmpty() && (favorites || catalogs.none {it.hit.title.contains(query,true)})) item(span={ GridItemSpan(maxLineSpan) }) {
-            Column(Modifier.fillMaxWidth().padding(vertical=52.dp),horizontalAlignment=Alignment.CenterHorizontally) {
+    // Keep the user's scroll anchor across layout switches and opening the reader.
+    var previousSort by rememberSaveable {mutableIntStateOf(ordering)}
+    LaunchedEffect(ordering,query,favorites){
+        if(previousSort!=ordering || query.isNotEmpty() || favorites) grid.scrollToItem(0)
+        previousSort=ordering
+    }
+    LazyVerticalGrid(GridCells.Fixed(columns),state=grid,
+        contentPadding=PaddingValues(start=18.dp,end=18.dp,top=6.dp,bottom=20.dp),
+        horizontalArrangement=Arrangement.spacedBy(if(columns==4) 10.dp else 16.dp),
+        verticalArrangement=Arrangement.spacedBy(if(columns==1) 8.dp else 18.dp)){
+        if(recent!=null) item(key="continue",span={GridItemSpan(maxLineSpan)}){ContinueBook(recent,vm)}
+        if(visible.isEmpty()) item(span={GridItemSpan(maxLineSpan)}){
+            Column(Modifier.fillMaxWidth().padding(vertical=52.dp),horizontalAlignment=Alignment.CenterHorizontally){
                 Icon(Icons.Outlined.LibraryBooks,null,Modifier.size(48.dp),tint=colors.primary)
-                Text(when { books.isEmpty()->"把第一本书放进 Margin"; favorites->"没有符合条件的收藏"; else->"没有找到这本书" },
+                Text(when {empty->"把第一本书放进 Margin";favorites->"没有符合条件的收藏";else->"没有找到这本书"},
                     Modifier.padding(14.dp),fontWeight=FontWeight.Bold,fontSize=19.sp)
-                if(books.isEmpty()) Button(pick) { Text("导入书籍") }
-                else TextButton({ favorites=false; query=""; filter=false }) { Text("查看全部藏书") }
+                if(empty) Button(pick){Text("导入书籍")}
+                else TextButton({favorites=false;query="";filter=false}){Text("查看全部藏书")}
             }
         }
-        items(visible,key={ it.id }) { book ->
-            val open = Modifier.combinedClickable(onClick={ vm.open(book) },onLongClick={ selected=book })
-            val caption = (if(book.favorite) "★ " else "")+book.title
-            if(list) Row(Modifier.clip(RoundedCornerShape(16.dp)).background(colors.surface).then(open).padding(12.dp),
-                verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(14.dp)) {
-                Box(Modifier.width(48.dp)) { Cover(book,vm.file(book.id)) }
-                Column(Modifier.weight(1f)) {
+        items(visible,key={it.id}) { entry ->
+            val book=entry.book
+            val click:()->Unit={if(book!=null) vm.open(book) else serial=entry.novel}
+            val open=if(book==null) Modifier.clickable(onClick=click)
+                else Modifier.combinedClickable(onClick=click,onLongClick={selected=book})
+            val caption=(if(book?.favorite==true) "★ " else "")+entry.title
+            val downloading=book==null && vm.transfers.running && vm.transfers.active?.hit?.url==entry.novel?.hit?.url
+            val detail=when{
+                downloading -> "下载中"
+                book==null -> "网文 · ${entry.novel!!.rows.size} 章"
+                book.opened==0L -> "${book.type} · 未读"
+                else -> "${book.type} · 已读 ${(entry.progress*100).toInt()}%"
+            }
+            if(columns==1) Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                .background(colors.surface).then(open).padding(10.dp),
+                verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(14.dp)){
+                Box(Modifier.width(48.dp)){ShelfCover(entry.id,entry.title,entry.type,book?.let {vm.file(it.id)},true)}
+                Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(5.dp)){
                     Text(caption,maxLines=2,fontWeight=FontWeight.SemiBold,overflow=TextOverflow.Ellipsis)
-                    Text(book.type+"  ·  "+(book.page+1)+" / "+book.total,fontSize=13.sp,color=colors.onSurfaceVariant)
+                    Text(detail,fontSize=13.sp,color=colors.onSurfaceVariant)
                 }
-                action(Icons.Outlined.MoreHoriz,"管理书籍") { selected=book }
-            } else Column(open) {
-                Cover(book,vm.file(book.id))
-                Text(caption,Modifier.padding(top=8.dp),maxLines=2,overflow=TextOverflow.Ellipsis,
-                    fontWeight=FontWeight.Medium,fontSize=14.sp,lineHeight=19.sp)
-                Text(book.type+" · "+if(book.opened==0L) "未读" else ((book.page+1)*100/book.total).toString()+"%",
-                    fontSize=12.sp,color=colors.onSurfaceVariant)
+                if(book!=null) action(Icons.Outlined.MoreHoriz,"管理书籍"){selected=book}
+                else Icon(Icons.Outlined.ChevronRight,null)
+            } else Column(open){
+                ShelfCover(entry.id,entry.title,entry.type,book?.let {vm.file(it.id)})
+                Text(if(downloading)"下载中 · $caption" else caption,Modifier.padding(top=7.dp),
+                    maxLines=1,overflow=TextOverflow.Ellipsis,fontWeight=FontWeight.Medium,
+                    fontSize=if(columns==4) 12.sp else 14.sp,lineHeight=18.sp)
             }
         }
     }
