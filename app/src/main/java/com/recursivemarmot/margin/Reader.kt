@@ -268,6 +268,11 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
             val epubPaged = epub && !scroll
             val pagedText = (reading || epub) && !scroll
             val flow = remember(pages,epubPaged) { if(epubPaged) pages?.let(::EpubText) else null }
+            val context=LocalContext.current
+            val endToast=remember(context) {
+                android.widget.Toast.makeText(context,"已经是最后一页了",android.widget.Toast.LENGTH_SHORT)
+            }
+            DisposableEffect(endToast) { onDispose { endToast.cancel() } }
             var epubLayout by remember { mutableStateOf<EpubPagination?>(null) }
             val savedPlace = options[longPreferencesKey("sheet:"+book.id)] ?: 0L
             var anchor by rememberSaveable { mutableIntStateOf(
@@ -302,7 +307,16 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                 if(epubPaged) {
                     selected=""
                     // A turn is an event. Repeated directions can arrive before recomposition.
-                    val place=epubLayout?.turn(page,anchor,delta) ?: return
+                    val layout=epubLayout ?: return
+                    val place=layout.turn(page,anchor,delta)
+                    if(place==null) {
+                        if(delta>0) {
+                            autoTurn=false
+                            endToast.show()
+                        }
+                        return
+                    }
+                    endToast.cancel()
                     anchor=place.offset
                     page=place.section
                     return
