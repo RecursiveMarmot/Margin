@@ -104,6 +104,18 @@ internal class EpubPagination(private val text:EpubText,private val measurer:Tex
         return end
     }
 
+    fun startAt(section:Int,offset:Int):Int {
+        val index=text.absolute(section,offset)
+        return if(index+1<text.length && text.slice(index,index+1).isBlank()) index+1 else index
+    }
+
+    fun turn(section:Int,offset:Int,delta:Int):EpubPosition? {
+        if(text.length==0 || delta==0) return null
+        val start=startAt(section,offset)
+        val target=if(delta>0) end(start) else before(start)
+        return if(target in 0 until text.length && target!=start) text.position(target) else null
+    }
+
     fun end(start:Int):Int {
         next[start]?.let { return it }
         val limit=minOf(text.length,start+4096)

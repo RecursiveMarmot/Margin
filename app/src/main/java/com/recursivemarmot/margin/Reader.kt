@@ -268,7 +268,7 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
             val epubPaged = epub && !scroll
             val pagedText = (reading || epub) && !scroll
             val flow = remember(pages,epubPaged) { if(epubPaged) pages?.let(::EpubText) else null }
-            var epubStep by remember { mutableIntStateOf(0) }
+            var epubLayout by remember { mutableStateOf<EpubPagination?>(null) }
             val savedPlace = options[longPreferencesKey("sheet:"+book.id)] ?: 0L
             var anchor by rememberSaveable { mutableIntStateOf(
                 if (savedPlace.shr(32).toInt() == page) savedPlace.toInt() else 0) }
@@ -301,7 +301,10 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                 if (!pagedText) { jump(page+delta); return }
                 if(epubPaged) {
                     selected=""
-                    epubStep=delta
+                    // A turn is an event. Repeated directions can arrive before recomposition.
+                    val place=epubLayout?.turn(page,anchor,delta) ?: return
+                    anchor=place.offset
+                    page=place.section
                     return
                 }
                 val next = sheets.getOrNull(sheetIndex+delta)
@@ -457,21 +460,13 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                                 val pagination=remember(flow,measurer,style,w,h) {
                                     EpubPagination(flow,measurer,style,w,(h-4).coerceAtLeast(1))
                                 }
-                                val offset=flow.absolute(i,anchor)
-                                val start=if(flow.slice(offset,offset+1).isBlank() && offset+1<flow.length) offset+1 else offset
+                                val start=pagination.startAt(i,anchor)
                                 val end=pagination.end(start)
                                 val value=remember(start,end,notes,flow) { flow.highlighted(start,end,notes) }
                                 LaunchedEffect(i,anchor) { vm.saveSheet(book.id,i,anchor) }
-                                LaunchedEffect(epubStep) {
-                                    if(epubStep!=0) {
-                                        val next=if(epubStep>0) end else pagination.before(start)
-                                        if(next in 0 until flow.length && next!=start) {
-                                            val place=flow.position(next)
-                                            anchor=place.offset
-                                            page=place.section
-                                        }
-                                        epubStep=0
-                                    }
+                                DisposableEffect(pagination) {
+                                    epubLayout=pagination
+                                    onDispose { if(epubLayout===pagination) epubLayout=null }
                                 }
                                 key(start) {
                                     val entrance=remember { androidx.compose.animation.core.Animatable(if(motion==0) 0f else 1f) }
