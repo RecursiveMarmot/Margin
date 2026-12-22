@@ -13,11 +13,15 @@ android {
         applicationId = "com.recursivemarmot.margin"
         minSdk = 26
         targetSdk = 35
-        versionCode = 37
-        versionName = "1.8.8"
+        versionCode = 38
+        versionName = "1.8.9"
     }
     buildTypes.named("release") {
         isDebuggable = false
+        ndk { abiFilters += "arm64-v8a" }
+        isMinifyEnabled = true
+        isShrinkResources = true
+        proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         // Keep local upgrades compatible with previously installed personal builds.
         if (providers.gradleProperty("personalRelease").orNull == "true") {
             signingConfig = signingConfigs.getByName("debug")
