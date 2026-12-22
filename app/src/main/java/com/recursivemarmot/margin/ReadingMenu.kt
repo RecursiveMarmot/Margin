@@ -138,7 +138,9 @@ internal fun DirectoryPanel(
             Segment(listOf("目录","书签","批注"),kind) { kind=it }
             Crossfade(targetState=kind,animationSpec=tween(180),label="directoryTab") { tab ->
                 when(tab) {
-                    0 -> DirectoryList(chapters,currentPage,total,notes,busy,ready,onBuild,onOpen,onBookmark,hasBookmark,previous,onRestore)
+                    0 -> Column(Modifier.fillMaxWidth()) {
+                        DirectoryList(chapters,currentPage,total,notes,busy,ready,onBuild,onOpen,onBookmark,hasBookmark,previous,onRestore)
+                    }
                     1,2 -> MarkList(notes.filter { if(tab==1) it.bookmark else !it.bookmark },onOpen,onEdit)
                 }
             }
@@ -147,7 +149,7 @@ internal fun DirectoryPanel(
 }
 
 @Composable
-private fun DirectoryList(
+private fun ColumnScope.DirectoryList(
     chapters:List<Chapter>,currentPage:Int,total:Int,notes:List<Note>,
     busy:Boolean,ready:Boolean,onBuild:()->Unit,
     onOpen:(Int)->Unit,onBookmark:()->Unit,hasBookmark:Boolean,
@@ -175,7 +177,8 @@ private fun DirectoryList(
         TextButton({ closed=branches }) { Text("全部折叠",fontSize=13.sp) }
         TextButton({ closed=emptySet() }) { Text("全部展开",fontSize=13.sp) }
     }
-    LazyColumn(Modifier.fillMaxWidth().heightIn(max=360.dp)) {
+    // Keep the toolbar and footer outside the scrollable chapter viewport.
+    LazyColumn(Modifier.fillMaxWidth().weight(1f,fill=false).heightIn(max=360.dp)) {
         items(visible,key={it}) { i ->
             val chapter=chapters[i]
             val isActive=i==active

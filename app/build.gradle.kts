@@ -13,8 +13,8 @@ android {
         applicationId = "com.recursivemarmot.margin"
         minSdk = 26
         targetSdk = 35
-        versionCode = 39
-        versionName = "1.9.0"
+        versionCode = 40
+        versionName = "1.9.1"
     }
     buildTypes.named("release") {
         isDebuggable = false
