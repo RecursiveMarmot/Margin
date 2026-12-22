@@ -44,7 +44,7 @@ suspend fun visitPages(file:File,book:Book,range:IntRange,visit:suspend (Int,Str
             }
         }
     } else {
-        val pages=readSections(file,book.type)
+        val pages=readSectionsCached(file,book.type)
         for(i in range) {
             currentCoroutineContext().ensureActive()
             visit(i,pages[i])

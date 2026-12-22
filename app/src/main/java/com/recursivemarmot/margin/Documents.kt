@@ -18,6 +18,18 @@ import javax.xml.parsers.SAXParserFactory
 private const val TEXT_LIMIT = 12 * 1024 * 1024
 private const val FILE_LIMIT = 256L * 1024 * 1024
 
+private val sectionCache = object : LinkedHashMap<String, List<String>>(4, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<String>>?) = size > 2
+}
+
+internal fun readSectionsCached(file: File, type: String): List<String> {
+    val key = file.path + "|" + file.lastModified() + "|" + file.length() + "|" + type
+    synchronized(sectionCache) { sectionCache[key]?.let { return it } }
+    val result = readSections(file, type)
+    synchronized(sectionCache) { sectionCache[key] = result }
+    return result
+}
+
 private fun cjkChar(c: Char) = c.code >= 0x2E80
 
 private val blockTags = setOf("body", "p", "div", "section", "article", "aside", "header", "footer",
@@ -61,10 +73,17 @@ private fun compoundMatches(compound: CssCompound, frame: EpubFrame): Boolean {
     return compound.classes.all { it in frame.classes }
 }
 
-private fun selectorMatches(selector: String, stack: List<EpubFrame>): Boolean {
+private data class CompiledSelector(val compounds: List<CssCompound>)
+
+private fun compileSelector(selector: String): CompiledSelector? {
     val parts = selector.replace(">", " ").trim().split(Regex("\\s+"))
-    if (parts.isEmpty() || stack.isEmpty()) return false
-    val compounds = parts.map { parseCssCompound(it) ?: return false }
+    if (parts.isEmpty()) return null
+    return CompiledSelector(parts.map { parseCssCompound(it) ?: return null })
+}
+
+private fun selectorMatches(selector: CompiledSelector, stack: List<EpubFrame>): Boolean {
+    val compounds = selector.compounds
+    if (stack.isEmpty()) return false
     if (!compoundMatches(compounds.last(), stack.last())) return false
     var frameIndex = stack.size - 2
     for (ci in compounds.lastIndex - 1 downTo 0) {
@@ -80,6 +99,18 @@ private fun selectorMatches(selector: String, stack: List<EpubFrame>): Boolean {
         if (!matched) return false
     }
     return true
+}
+
+private data class CompiledRule(val selector: CompiledSelector, val specificity: Int, val indent: Double)
+
+private fun compileCss(text: String): List<CompiledRule> {
+    if (text.isBlank()) return emptyList()
+    return parseCssRules(text).mapNotNull { rule ->
+        val value = rule.declarations["text-indent"] ?: return@mapNotNull null
+        val indent = cssIndentEm(value) ?: return@mapNotNull null
+        val selector = compileSelector(rule.selector) ?: return@mapNotNull null
+        CompiledRule(selector, rule.specificity, indent)
+    }
 }
 
 fun InputStream.copyChecked(dest: File, update: (Long) -> Unit): String {
@@ -195,6 +226,7 @@ fun readSections(file: File, type: String): List<String> {
             if (target.scheme != null || target.authority != null) return null
             return target.path.removePrefix("/")
         }
+        val cssCache = mutableMapOf<String, List<CompiledRule>>()
         fun chapter(path: String) {
             var show = false
             var hidden = 0
@@ -270,7 +302,7 @@ fun readSections(file: File, type: String): List<String> {
                     }
                 })
             } else {
-                val cssRules = mutableListOf<CssRule>()
+                val cssRules = mutableListOf<CompiledRule>()
                 val styleText = StringBuilder()
                 var inStyle = false
                 var pendingSpace = false
@@ -306,11 +338,12 @@ fun readSections(file: File, type: String): List<String> {
                     }
                     body.append(c)
                 }
-                fun addCss(text: String) {
-                    if (text.isBlank()) return
-                    cssRules += parseCssRules(text).filter { "text-indent" in it.declarations }
+                fun addRules(rules: List<CompiledRule>) {
+                    if (rules.isEmpty()) return
+                    cssRules += rules
                     cssRules.sortBy { it.specificity }
                 }
+                fun addCss(text: String) = addRules(compileCss(text))
                 val stack = ArrayList<EpubFrame>()
                 parse(path, object : DefaultHandler() {
                     override fun startElement(uri: String, local: String, q: String, attrs: Attributes) {
@@ -326,11 +359,19 @@ fun readSections(file: File, type: String): List<String> {
                             val href = saxAttr(attrs, "href")
                             if ("stylesheet" in rel && href != null) {
                                 val cssPath = resolveFrom(path, href)
-                                val entry = cssPath?.let { zip.getEntry(it) }
-                                if (entry != null) {
-                                    budget -= entry.size
-                                    if (entry.size >= 0 && budget >= 0)
-                                        addCss(zip.getInputStream(entry).bufferedReader().use { it.readText() })
+                                if (cssPath != null) {
+                                    val cached = cssCache[cssPath]
+                                    if (cached != null) addRules(cached)
+                                    else {
+                                        val entry = zip.getEntry(cssPath)
+                                        if (entry != null && entry.size >= 0 && entry.size <= budget) {
+                                            budget -= entry.size
+                                            val rules = compileCss(zip.getInputStream(entry)
+                                                .bufferedReader().use { it.readText() })
+                                            cssCache[cssPath] = rules
+                                            addRules(rules)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -346,9 +387,7 @@ fun readSections(file: File, type: String): List<String> {
                         if (cssRules.isNotEmpty()) {
                             val path = stack + frame
                             for (rule in cssRules) {
-                                if (!selectorMatches(rule.selector, path)) continue
-                                val value = rule.declarations["text-indent"] ?: continue
-                                cssIndentEm(value)?.let { frame.indent = it }
+                                if (selectorMatches(rule.selector, path)) frame.indent = rule.indent
                             }
                         }
                         saxAttr(attrs, "style")?.let { style ->

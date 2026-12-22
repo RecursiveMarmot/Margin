@@ -190,7 +190,7 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
         }
     }
     LaunchedEffect(book.id) {
-        if (!isPdf) try { rawPages = withContext(Dispatchers.IO) { readSections(file, book.type) } }
+        if (!isPdf) try { rawPages = withContext(Dispatchers.IO) { readSectionsCached(file, book.type) } }
         catch (e: IOException) { error = true }
         catch (e: Exception) { if (isActive) error = true }
     }
@@ -204,7 +204,8 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
     LaunchedEffect(pages,book.id) {
         val loaded=pages ?: return@LaunchedEffect
         if(isPdf) return@LaunchedEffect
-        indexRows=chaptersFromPages(loaded)
+        val found=withContext(Dispatchers.Default) { chaptersFromPages(loaded) }
+        indexRows=found
         indexReady=true
     }
     val (clock,battery)=rememberClockAndBattery()
@@ -541,7 +542,11 @@ fun Reader(vm: LibraryModel, book: Book, notes: List<Note>, night: Boolean, opti
                 } else Modifier)) {
                     when {
                         error -> Text("读取失败，请重新导入文档",Modifier.align(Alignment.Center))
-                        !isPdf && pages == null -> CircularProgressIndicator(Modifier.align(Alignment.Center))
+                        !isPdf && pages == null -> Column(Modifier.align(Alignment.Center),
+                            horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(10.dp)) {
+                            CircularProgressIndicator()
+                            Text("正在解析书籍内容…",fontSize=13.sp,color=ink.copy(alpha=.65f))
+                        }
                         epubPaged -> content(page)
                         pagedText -> key(page) { content(page) }
                         scroll -> LazyColumn(Modifier.fillMaxSize(),state = list, userScrollEnabled = !zoom,

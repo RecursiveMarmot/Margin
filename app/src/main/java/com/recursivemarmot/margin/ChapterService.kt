@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.*
 import kotlinx.coroutines.*
 import org.json.JSONArray
@@ -86,7 +87,11 @@ internal fun ChapterPreview(n:TxtNovel,t:NovelTransfer,i:Int,go:(Int)->Unit,back
             }
             Box(Modifier.weight(1f)){
                 when(body){
-                    null->CircularProgressIndicator()
+                    null->Column(horizontalAlignment=Alignment.CenterHorizontally,
+                        verticalArrangement=Arrangement.spacedBy(10.dp)) {
+                        CircularProgressIndicator()
+                        Text("正在获取章节正文…",fontSize=13.sp,color=colors.onSurfaceVariant)
+                    }
                     ""->TextButton({retry++}){Text("正文加载失败，点击重试")}
                     else->Text(body.orEmpty(),Modifier.verticalScroll(rememberScrollState()),fontSize=19.sp,lineHeight=33.sp)
                 }
