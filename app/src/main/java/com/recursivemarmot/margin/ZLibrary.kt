@@ -35,25 +35,25 @@ internal class DomainRequest(val host:String,val download:Boolean){
 }
 
 internal class SiteAccess {
-    private val allowed=mutableSetOf<String>()
+    private val allowed=mutableMapOf<String,MutableSet<String>>()
     var pending by mutableStateOf<DomainRequest?>(null)
         private set
 
-    fun allows(raw:String):Boolean {
+    fun allows(raw:String,account:String):Boolean {
         if(isZLink(raw)) return true
         val host=externalHost(raw) ?: return false
-        return allowed.any { matchesDomain(host,it) }
+        return allowed[account].orEmpty().any { matchesDomain(host,it) }
     }
 
-    suspend fun approve(raw:String,download:Boolean):Boolean=withContext(Dispatchers.Main.immediate){
-        if(allows(raw)) return@withContext true
+    suspend fun approve(raw:String,download:Boolean,account:String):Boolean=withContext(Dispatchers.Main.immediate){
+        if(allows(raw,account)) return@withContext true
         val host=externalHost(raw) ?: return@withContext false
         if(pending!=null) return@withContext false
         val request=DomainRequest(host,download)
         pending=request
         try {
             val ok=request.answer.await()
-            if(ok) allowed.add(host)
+            if(ok) allowed.getOrPut(account){mutableSetOf()}.add(host)
             ok
         } finally { pending=null }
     }
@@ -84,7 +84,21 @@ internal fun isBookResponse(type:String?,start:ByteArray):Boolean {
 
 @android.annotation.SuppressLint("SetJavaScriptEnabled")
 @Composable
-internal fun ZLibrary(vm:LibraryModel,initial:String,close:()->Unit){
+internal fun ZLibrary(vm:LibraryModel,initial:String,accountId:String=vm.zPool.active,login:Boolean=false,close:()->Unit){
+    val pool=vm.zPool
+    val slot=pool.slots.firstOrNull { it.id==accountId }
+    if(slot==null || (accountId!=DEFAULT_Z && !pool.supported)) {
+        Text("当前账号会话不可用，请更新系统 WebView 或切换到默认账号。")
+        TextButton(close){Text("返回")}
+        return
+    }
+    key(accountId) { ZSession(vm,initial,slot,login,close) }
+}
+
+@Composable
+private fun ZSession(vm:LibraryModel,initial:String,slot:ZSlot,login:Boolean,close:()->Unit){
+    val today=zToday()
+    val pool=vm.zPool
     val context=LocalContext.current
     var host by remember {mutableStateOf("Z-Library")}
     var message by remember {mutableStateOf("")}
@@ -94,24 +108,28 @@ internal fun ZLibrary(vm:LibraryModel,initial:String,close:()->Unit){
     val scope=rememberCoroutineScope()
     val web=remember {
         WebView(context).apply {
+            val cookies=if(slot.id==DEFAULT_Z) CookieManager.getInstance() else {
+                androidx.webkit.WebViewCompat.setProfile(this,slot.id)
+                androidx.webkit.WebViewCompat.getProfile(this).cookieManager
+            }
             settings.javaScriptEnabled=true
             settings.domStorageEnabled=true
             settings.allowFileAccess=false
             settings.allowContentAccess=false
             settings.mixedContentMode=WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this,false)
+            cookies.setAcceptThirdPartyCookies(this,false)
             webViewClient=object:WebViewClient(){
                 override fun shouldOverrideUrlLoading(v:WebView,r:WebResourceRequest):Boolean {
                     if(!r.isForMainFrame) return false
                     val target=r.url.toString()
-                    if(access.allows(target)) return false
+                    if(access.allows(target,slot.id)) return false
                     loading=false
                     if(externalHost(target)==null || r.method!="GET"){
                         message="仅支持标准 HTTPS 网页和文件链接"
                         return true
                     }
                     scope.launch {
-                        if(access.approve(target,false)) v.loadUrl(target)
+                        if(access.approve(target,false,slot.id)) v.loadUrl(target)
                         else message="已取消访问 "+r.url.host
                     }
                     return true
@@ -119,7 +137,7 @@ internal fun ZLibrary(vm:LibraryModel,initial:String,close:()->Unit){
                 override fun onPageStarted(v:WebView,url:String,icon:android.graphics.Bitmap?){
                     loading=true
                     message=""
-                    if(!access.allows(url)){
+                    if(!access.allows(url,slot.id)){
                         v.stopLoading()
                         loading=false
                         message="未授权的地址，已停止加载"
@@ -160,7 +178,7 @@ internal fun ZLibrary(vm:LibraryModel,initial:String,close:()->Unit){
                             fit();
                         })()
                     """,null)
-                    CookieManager.getInstance().flush()
+                    cookies.flush()
                 }
                 override fun onReceivedError(v:WebView,r:WebResourceRequest,e:WebResourceError){
                     if(r.isForMainFrame){loading=false;message="页面加载失败，请检查网络后刷新"}
@@ -170,9 +188,10 @@ internal fun ZLibrary(vm:LibraryModel,initial:String,close:()->Unit){
                 loading=false
                 message=when {
                     !isZLink(url) && externalHost(url)==null->"仅支持标准 HTTPS 下载地址"
+                    login->"请先确认登录，再从搜索页下载"
                     size>256L*1024*1024->"文件超出 256 MB 上限"
                     vm.status.isNotEmpty()->"请等待当前导入完成"
-                    else->{vm.downloadZ(url,agent ?: settings.userAgentString,disposition,mime);""}
+                    else->{vm.downloadZ(url,agent ?: settings.userAgentString,disposition,mime,slot.id,cookies);""}
                 }
             }
             if(isZLink(initial)) loadUrl(initial) else loadUrl(zHome)
@@ -186,7 +205,27 @@ internal fun ZLibrary(vm:LibraryModel,initial:String,close:()->Unit){
         TextButton({web.loadUrl(zHome)}){Text("首页")}
         TextButton({web.reload()}){Text("刷新")}
     }
-    field(query,"Z-Library 搜索",{query=it.take(200)}){
+    Row(Modifier.fillMaxWidth().padding(horizontal=12.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+        Text(slot.label+" · 预计剩余 "+slot.remaining(today)+" 本",Modifier.weight(1f),fontSize=13.sp)
+        if(login) TextButton({
+            pool.configure(slot.id,slot.label,slot.remaining(java.time.LocalDate.now()),true)
+            pool.select(slot.id)
+            close()
+        },enabled=!loading && isZLink(web.url.orEmpty())){Text("确认已登录")}
+        else if(pool.slots.size>1) {
+            var menu by remember { mutableStateOf(false) }
+            Box {
+                TextButton({menu=true},enabled=vm.status.isEmpty()){Text("切换账号")}
+                DropdownMenu(menu,{menu=false}) {
+                    pool.slots.forEach { item ->
+                        DropdownMenuItem(text={Text(item.label+" · "+item.remaining(today)+" 本")},
+                            onClick={menu=false;pool.select(item.id)},enabled=item.id==DEFAULT_Z || pool.supported)
+                    }
+                }
+            }
+        }
+    }
+    if(!login) field(query,"Z-Library 搜索",{query=it.take(200)}){
         if(query.isNotBlank()) web.loadUrl(zSearch(query.trim()))
     }
     if(loading) LinearProgressIndicator(Modifier.fillMaxWidth())

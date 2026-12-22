@@ -378,6 +378,10 @@ fun Settings(vm: LibraryModel, mode: Int) {
     val export = rememberLauncherForActivityResult(CreateDocument("text/markdown")) { it?.let(vm::export) }
     val prefs by vm.options.collectAsState()
     fun number(key:String,default:Int=0) = prefs[intPreferencesKey(key)] ?: default
+    if(detail==5) {
+        ZAccounts(vm){detail=0}
+        return
+    }
     heading("设置")
     Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal=18.dp,vertical=8.dp),
         verticalArrangement=Arrangement.spacedBy(12.dp)) {
@@ -415,6 +419,8 @@ fun Settings(vm: LibraryModel, mode: Int) {
         Group {
             ToggleRow("仅显示免费下载",number("freeOnly")==1) { vm.set("freeOnly",if(it) 1 else 0) }
             HorizontalDivider(Modifier.padding(start=16.dp),color=colors.outlineVariant)
+            Entry(Icons.Outlined.AccountCircle,"Z-Library 账号额度池",vm.zPool.current.label+" · 登录、切换与额度") { detail=5 }
+            HorizontalDivider(Modifier.padding(start=50.dp),color=colors.outlineVariant)
             Entry(Icons.Outlined.AutoAwesome,"AI 与模型服务","模型、API Key 与连接测试") { detail=1 }
         }
         Text("数据",Modifier.padding(top=6.dp),fontWeight=FontWeight.SemiBold,fontSize=19.sp)

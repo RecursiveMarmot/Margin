@@ -13,8 +13,8 @@ android {
         applicationId = "com.recursivemarmot.margin"
         minSdk = 26
         targetSdk = 35
-        versionCode = 38
-        versionName = "1.8.9"
+        versionCode = 39
+        versionName = "1.9.0"
     }
     buildTypes.named("release") {
         isDebuggable = false
@@ -39,6 +39,7 @@ ksp {
     arg("room.incremental", "true")
 }
 dependencies {
+    implementation("androidx.webkit:webkit:1.12.1")
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
     implementation("org.jsoup:jsoup:1.18.3")

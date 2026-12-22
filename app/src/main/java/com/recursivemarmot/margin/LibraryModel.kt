@@ -164,14 +164,15 @@ class LibraryModel(private val app: Application) : AndroidViewModel(app) {
             catch(_:Exception){messages.emit("另存失败，请检查保存位置")}
         }
     }
+    internal val zPool=ZPool(app)
     internal val siteAccess=SiteAccess()
-    internal fun downloadZ(url:String,agent:String,disposition:String?,mime:String?) = transfer(listOf(suspend {
-        val cookies=android.webkit.CookieManager.getInstance()
+    internal fun downloadZ(url:String,agent:String,disposition:String?,mime:String?,
+        accountId:String,cookies:android.webkit.CookieManager) = transfer(listOf(suspend {
         val session=client.newBuilder().followRedirects(false).retryOnConnectionFailure(false).build()
         var target=url
         var book:Pair<Book,Boolean>?=null
         for(step in 0..5){
-            require(siteAccess.approve(target,true)){"下载地址未获授权"}
+            require(siteAccess.approve(target,true,accountId)){"下载地址未获授权"}
             val official=isZLink(target)
             val req=okhttp3.Request.Builder().url(target).header("User-Agent",agent)
             if(official) cookies.getCookie(target)?.let {req.header("Cookie",it)}
@@ -187,6 +188,11 @@ class LibraryModel(private val app: Application) : AndroidViewModel(app) {
                     val source=r.body!!.source()
                     require(source.request(1) && isBookResponse(type,source.peek().readByteArray(minOf(source.buffer.size,512L)))){"返回的不是书籍，请检查登录、验证或下载额度"}
                     book=importOne(name,source.inputStream())
+                    if(book?.second==true) withContext(NonCancellable+Dispatchers.Main.immediate) {
+                        val before=zPool.active
+                        zPool.record(accountId)
+                        if(before!=zPool.active) messages.tryEmit("下次下载使用 "+zPool.current.label)
+                    }
                 }
             }
             if(book!=null) break
